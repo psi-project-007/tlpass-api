@@ -84,35 +84,86 @@ type preloginRecord struct {
 	KDF KDF `dynamodbav:"kdf"`
 }
 
+// GetPrelogin returns ErrNotFound until POST /profile has stored the KDF settings.
 func (d *Dynamo) GetPrelogin(ctx context.Context, emailHash string) (KDF, error) {
 	var r preloginRecord
-	err := d.get(ctx, emailPK(emailHash), preloginSK, &r)
-	return r.KDF, err
+	if err := d.get(ctx, emailPK(emailHash), preloginSK, &r); err != nil {
+		return KDF{}, err
+	}
+	if r.KDF.Type == "" {
+		return KDF{}, ErrNotFound
+	}
+	return r.KDF, nil
 }
 
 func (d *Dynamo) GetProfile(ctx context.Context, userID string) (Profile, error) {
 	var p Profile
-	err := d.get(ctx, userPK(userID), profileSK, &p)
-	return p, err
+	if err := d.get(ctx, userPK(userID), profileSK, &p); err != nil {
+		return p, err
+	}
+	if p.Slots.Master == "" {
+		return Profile{}, ErrNotFound
+	}
+	return p, nil
+}
+
+const unverified = "UNVERIFIED"
+
+func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error {
+	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Put: &types.Put{
+				TableName: &d.Table,
+				Item: withKey(map[string]types.AttributeValue{
+					"createdAt": str(createdAt), "GSI1PK": str(unverified), "GSI1SK": str(createdAt),
+				}, userPK(userID), profileSK),
+				ConditionExpression: aws.String("attribute_not_exists(PK)"),
+			}},
+			{Put: &types.Put{
+				TableName: &d.Table,
+				Item:      withKey(map[string]types.AttributeValue{"userId": str(userID)}, emailPK(emailHash), preloginSK),
+			}},
+		},
+	})
+	if isConditionFailed(err) {
+		return ErrExists
+	}
+	return err
 }
 
 func (d *Dynamo) CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error {
-	profile, err := attributevalue.MarshalMap(p)
+	vals, err := attributevalue.MarshalMap(map[string]any{
+		":kdf": p.KDF, ":slots": p.Slots, ":verifier": p.RecoveryVerifierHash, ":settings": p.Settings,
+		":verified": p.EmailVerifiedAt, ":created": p.CreatedAt, ":user": userID,
+	})
 	if err != nil {
 		return err
 	}
-	prelogin, err := attributevalue.MarshalMap(preloginRecord{KDF: p.KDF})
-	if err != nil {
-		return err
+	profileVals := map[string]types.AttributeValue{}
+	for _, k := range []string{":kdf", ":slots", ":verifier", ":settings", ":verified", ":created"} {
+		profileVals[k] = vals[k]
 	}
+	// The sign-up record from the pre-signup trigger is updated in place. Setting
+	// emailVerifiedAt stands in for email verification (TLP-002) until it is built, so the
+	// record also leaves the UNVERIFIED index.
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
-			{Put: &types.Put{
-				TableName:           &d.Table,
-				Item:                withKey(profile, userPK(userID), profileSK),
-				ConditionExpression: aws.String("attribute_not_exists(PK)"),
+			{Update: &types.Update{
+				TableName: &d.Table,
+				Key:       key(userPK(userID), profileSK),
+				UpdateExpression: aws.String("SET kdf = :kdf, slots = :slots, recoveryVerifier = :verifier, " +
+					"settings = :settings, emailVerifiedAt = :verified, createdAt = if_not_exists(createdAt, :created) " +
+					"REMOVE GSI1PK, GSI1SK"),
+				ConditionExpression:       aws.String("attribute_not_exists(slots)"),
+				ExpressionAttributeValues: profileVals,
 			}},
-			{Put: &types.Put{TableName: &d.Table, Item: withKey(prelogin, emailPK(emailHash), preloginSK)}},
+			{Update: &types.Update{
+				TableName:                 &d.Table,
+				Key:                       key(emailPK(emailHash), preloginSK),
+				UpdateExpression:          aws.String("SET kdf = :kdf, userId = :user"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{":kdf": vals[":kdf"], ":user": vals[":user"]},
+			}},
 		},
 	})
 	if isConditionFailed(err) {

@@ -10,6 +10,7 @@ import (
 type Memory struct {
 	mu        sync.Mutex
 	prelogins map[string]KDF
+	signups   map[string]string // user id -> email hash of a sign-up without a vault yet
 	profiles  map[string]Profile
 	items     map[string]map[string]Item
 }
@@ -18,6 +19,7 @@ type Memory struct {
 func NewMemory() *Memory {
 	return &Memory{
 		prelogins: map[string]KDF{},
+		signups:   map[string]string{},
 		profiles:  map[string]Profile{},
 		items:     map[string]map[string]Item{},
 	}
@@ -43,12 +45,34 @@ func (m *Memory) GetProfile(_ context.Context, userID string) (Profile, error) {
 	return p, nil
 }
 
+func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.profiles[userID]; ok {
+		return ErrExists
+	}
+	if _, ok := m.signups[userID]; ok {
+		return ErrExists
+	}
+	m.signups[userID] = emailHash
+	return nil
+}
+
+// Signup reports whether a sign-up record without a vault exists, for tests.
+func (m *Memory) Signup(userID string) (emailHash string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	emailHash, ok = m.signups[userID]
+	return emailHash, ok
+}
+
 func (m *Memory) CreateProfile(_ context.Context, userID, emailHash string, p Profile) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.profiles[userID]; ok {
 		return ErrExists
 	}
+	delete(m.signups, userID)
 	m.profiles[userID] = p
 	m.prelogins[emailHash] = p.KDF
 	return nil

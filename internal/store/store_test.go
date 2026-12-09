@@ -54,6 +54,18 @@ func TestStoreContract(t *testing.T) {
 			if _, err := s.GetProfile(ctx, "u1"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("missing profile: %v", err)
 			}
+			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z"); !errors.Is(err, ErrExists) {
+				t.Fatalf("second sign-up: %v", err)
+			}
+			if _, err := s.GetProfile(ctx, "u1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("profile before setup: %v", err)
+			}
+			if _, err := s.GetPrelogin(ctx, "e1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("prelogin before setup: %v", err)
+			}
 			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
 				Settings: DefaultSettings, CreatedAt: "2026-12-09T12:00:00Z"}
 			if err := s.CreateProfile(ctx, "u1", "e1", p); err != nil {

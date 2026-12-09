@@ -4,8 +4,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -101,10 +99,7 @@ func decode(req request, v any) bool {
 }
 
 // EmailHash is the prelogin key: SHA-256 of the trimmed, lowercased email, hex encoded.
-func EmailHash(email string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
-	return hex.EncodeToString(sum[:])
-}
+func EmailHash(email string) string { return store.EmailHash(email) }
 
 // prelogin returns the KDF settings for an email. An unknown email gets the defaults,
 // the same answer as most real accounts, so it never shows whether an account exists.
