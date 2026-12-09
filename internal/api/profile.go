@@ -23,13 +23,17 @@ type profileBody struct {
 	RecoveryVerifier string      `json:"recoveryVerifier"`
 }
 
+// profileView is what GET /profile returns (TPASS-136): never the recovery slot,
+// the recovery verifier or an email code.
 type profileView struct {
-	KDF               store.KDF      `json:"kdf"`
-	Slots             store.Slots    `json:"slots"`
-	Settings          store.Settings `json:"settings"`
-	RecoveryConfirmed bool           `json:"recoveryConfirmed"`
-	EmailVerified     bool           `json:"emailVerified"`
-	CreatedAt         string         `json:"createdAt"`
+	KDF   store.KDF `json:"kdf"`
+	Slots struct {
+		Master string `json:"master"`
+	} `json:"slots"`
+	Settings store.Settings `json:"settings"`
+	// RecoveryKeyRequired is true until the recovery key is confirmed (TLP-037).
+	RecoveryKeyRequired bool   `json:"recoveryKeyRequired"`
+	EmailVerifiedAt     string `json:"emailVerifiedAt"`
 }
 
 // validKDF refuses an unknown type or anything below the tlpass-crypto minimums (DEC-019).
@@ -47,12 +51,13 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 	if err != nil {
 		return internal(err)
 	}
-	return jsonResponse(http.StatusOK, profileView{
-		KDF: p.KDF, Slots: p.Slots, Settings: p.Settings,
-		RecoveryConfirmed: p.RecoveryConfirmedAt != "",
-		EmailVerified:     p.EmailVerifiedAt != "",
-		CreatedAt:         p.CreatedAt,
-	})
+	view := profileView{
+		KDF: p.KDF, Settings: p.Settings,
+		RecoveryKeyRequired: p.RecoveryConfirmedAt == "",
+		EmailVerifiedAt:     p.EmailVerifiedAt,
+	}
+	view.Slots.Master = p.Slots.Master
+	return jsonResponse(http.StatusOK, view)
 }
 
 // createProfile stores the first setup: KDF settings, both key slots and the hash of the
