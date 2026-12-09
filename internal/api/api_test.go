@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,8 +82,21 @@ func TestProfileLifecycle(t *testing.T) {
 		t.Fatalf("before create: %d", s)
 	}
 	s, body := call(t, h, "POST /profile", profileJSON, nil, userClaims)
-	if s != http.StatusOK || body["recoveryConfirmed"] != false {
+	if s != http.StatusOK || body["recoveryKeyRequired"] != true {
 		t.Fatalf("create: %d %v", s, body)
+	}
+	// GET /profile returns only these fields (TPASS-136).
+	_, body = call(t, h, "GET /profile", "", nil, userClaims)
+	keys := []string{}
+	for k := range body {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if strings.Join(keys, ",") != "emailVerifiedAt,kdf,recoveryKeyRequired,settings,slots" {
+		t.Errorf("fields %v", keys)
+	}
+	if slots := body["slots"].(map[string]any); len(slots) != 1 || slots["master"] == nil {
+		t.Errorf("slots %v", slots)
 	}
 	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusConflict {
 		t.Errorf("second create: %d", s)
@@ -90,7 +105,7 @@ func TestProfileLifecycle(t *testing.T) {
 		t.Errorf("confirm: %d", s)
 	}
 	_, body = call(t, h, "GET /profile", "", nil, userClaims)
-	if body["recoveryConfirmed"] != true {
+	if body["recoveryKeyRequired"] != false {
 		t.Errorf("after confirm: %v", body)
 	}
 
