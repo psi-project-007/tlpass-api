@@ -40,3 +40,6 @@ go.work.sum
 cdk.out/
 coverage/
 *.csv
+
+# Lambda build output
+dist/

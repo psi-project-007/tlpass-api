@@ -1,0 +1,123 @@
+// Package api handles the TLPass HTTP API routes behind API Gateway (HTTP API, payload v2).
+// API Gateway's Cognito JWT authorizer has already checked the token on protected routes.
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+type (
+	request  = events.APIGatewayV2HTTPRequest
+	response = events.APIGatewayV2HTTPResponse
+)
+
+// Handler routes each request by its API Gateway route key.
+type Handler struct {
+	Store store.Store
+	Now   func() time.Time
+}
+
+type route func(h *Handler, ctx context.Context, req request, user string) response
+
+var routes = map[string]route{
+	"GET /profile":                     (*Handler).getProfile,
+	"POST /profile":                    (*Handler).createProfile,
+	"POST /profile/recovery-confirmed": (*Handler).confirmRecovery,
+	"GET /items":                       (*Handler).listItems,
+	"POST /items":                      (*Handler).createItem,
+	"PUT /items/{id}":                  (*Handler).updateItem,
+	"DELETE /items/{id}":               (*Handler).deleteItem,
+	"POST /items/{id}/trash":           (*Handler).trashItem,
+	"POST /items/{id}/restore":         (*Handler).restoreItem,
+	"DELETE /items/trash":              (*Handler).emptyTrash,
+}
+
+// Handle is the Lambda entry point.
+func (h *Handler) Handle(ctx context.Context, req request) (response, error) {
+	if req.RouteKey == "GET /prelogin" {
+		return h.prelogin(ctx, req), nil
+	}
+	fn, ok := routes[req.RouteKey]
+	if !ok {
+		return errorResponse(http.StatusNotFound, "not_found"), nil
+	}
+	user := claim(req, "sub")
+	if user == "" {
+		return errorResponse(http.StatusUnauthorized, "unauthorized"), nil
+	}
+	return fn(h, ctx, req, user), nil
+}
+
+func claim(req request, name string) string {
+	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.JWT == nil {
+		return ""
+	}
+	return req.RequestContext.Authorizer.JWT.Claims[name]
+}
+
+func (h *Handler) now() string {
+	return h.Now().UTC().Format(time.RFC3339)
+}
+
+// headers: no response may be cached by the browser or a proxy (TLP-016).
+var headers = map[string]string{
+	"Content-Type":  "application/json",
+	"Cache-Control": "no-store",
+}
+
+func jsonResponse(status int, body any) response {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return errorResponse(http.StatusInternalServerError, "internal")
+	}
+	return response{StatusCode: status, Headers: headers, Body: string(b)}
+}
+
+func errorResponse(status int, code string) response {
+	b, _ := json.Marshal(map[string]string{"error": code})
+	return response{StatusCode: status, Headers: headers, Body: string(b)}
+}
+
+func internal(err error) response {
+	slog.Error("request failed", "err", err)
+	return errorResponse(http.StatusInternalServerError, "internal")
+}
+
+func decode(req request, v any) bool {
+	dec := json.NewDecoder(strings.NewReader(req.Body))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v) == nil
+}
+
+// EmailHash is the prelogin key: SHA-256 of the trimmed, lowercased email, hex encoded.
+func EmailHash(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:])
+}
+
+// prelogin returns the KDF settings for an email. An unknown email gets the defaults,
+// the same answer as most real accounts, so it never shows whether an account exists.
+func (h *Handler) prelogin(ctx context.Context, req request) response {
+	email := req.QueryStringParameters["email"]
+	if email == "" || len(email) > 254 {
+		return errorResponse(http.StatusBadRequest, "invalid_email")
+	}
+	kdf, err := h.Store.GetPrelogin(ctx, EmailHash(email))
+	if errors.Is(err, store.ErrNotFound) {
+		kdf = store.DefaultKDF
+	} else if err != nil {
+		return internal(err)
+	}
+	return jsonResponse(http.StatusOK, map[string]any{"kdf": kdf})
+}

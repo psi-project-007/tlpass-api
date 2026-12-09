@@ -1,0 +1,159 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"regexp"
+	"time"
+
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// maxData caps one encrypted entry (name, URL, username, password, notes, history).
+const maxData = 32 * 1024
+
+// trashDays is how long an entry stays in Trash before DynamoDB TTL purges it (TLP-029).
+const trashDays = 30
+
+// The browser makes the item id, because it is part of the entry's additional data.
+var itemID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+var priorities = map[string]bool{"high": true, "medium": true, "low": true}
+
+type itemBody struct {
+	ID            string `json:"id"`
+	Data          string `json:"data"`
+	Priority      string `json:"priority"`
+	LastChangedAt string `json:"lastChangedAt"`
+	Version       int    `json:"version"`
+}
+
+func (b itemBody) valid() bool {
+	_, err := time.Parse(time.RFC3339, b.LastChangedAt)
+	return len(b.Data) <= maxData && envelope.MatchString(b.Data) && priorities[b.Priority] && err == nil
+}
+
+func (h *Handler) listItems(ctx context.Context, _ request, user string) response {
+	items, err := h.Store.ListItems(ctx, user)
+	if err != nil {
+		return internal(err)
+	}
+	return jsonResponse(http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) createItem(ctx context.Context, req request, user string) response {
+	var body itemBody
+	if !decode(req, &body) || !itemID.MatchString(body.ID) || !body.valid() {
+		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	it := store.Item{
+		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
+		Version: 1, UpdatedAt: h.now(),
+	}
+	err := h.Store.CreateItem(ctx, user, it)
+	if errors.Is(err, store.ErrExists) {
+		return errorResponse(http.StatusConflict, "item_exists")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	return jsonResponse(http.StatusCreated, it)
+}
+
+// save writes it as the next version after `from`, or answers 409 with the stored copy (TLP-028).
+func (h *Handler) save(ctx context.Context, user string, it store.Item, from int) response {
+	it.Version = from + 1
+	it.UpdatedAt = h.now()
+	saved, err := h.Store.UpdateItem(ctx, user, it)
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		return jsonResponse(http.StatusConflict, map[string]any{"error": "version_conflict", "item": saved})
+	case errors.Is(err, store.ErrNotFound):
+		return errorResponse(http.StatusNotFound, "not_found")
+	case err != nil:
+		return internal(err)
+	}
+	return jsonResponse(http.StatusOK, saved)
+}
+
+func (h *Handler) updateItem(ctx context.Context, req request, user string) response {
+	id := req.PathParameters["id"]
+	var body itemBody
+	if !decode(req, &body) || !itemID.MatchString(id) || (body.ID != "" && body.ID != id) ||
+		body.Version < 1 || !body.valid() {
+		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	cur, err := h.Store.GetItem(ctx, user, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return errorResponse(http.StatusNotFound, "not_found")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	cur.Data, cur.Priority, cur.LastChangedAt = body.Data, body.Priority, body.LastChangedAt
+	return h.save(ctx, user, cur, body.Version)
+}
+
+// moveTrash moves an item into or out of Trash. It works on the stored version,
+// because only plain fields change and the encrypted data is untouched.
+func (h *Handler) moveTrash(ctx context.Context, req request, user string, toTrash bool) response {
+	id := req.PathParameters["id"]
+	if !itemID.MatchString(id) {
+		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	cur, err := h.Store.GetItem(ctx, user, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return errorResponse(http.StatusNotFound, "not_found")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	if toTrash {
+		now := h.Now().UTC()
+		cur.DeletedAt = now.Format(time.RFC3339)
+		cur.PurgeAt = now.AddDate(0, 0, trashDays).Format(time.RFC3339)
+	} else {
+		cur.DeletedAt, cur.PurgeAt = "", ""
+	}
+	return h.save(ctx, user, cur, cur.Version)
+}
+
+func (h *Handler) trashItem(ctx context.Context, req request, user string) response {
+	return h.moveTrash(ctx, req, user, true)
+}
+
+func (h *Handler) restoreItem(ctx context.Context, req request, user string) response {
+	return h.moveTrash(ctx, req, user, false)
+}
+
+func (h *Handler) deleteItem(ctx context.Context, req request, user string) response {
+	id := req.PathParameters["id"]
+	if !itemID.MatchString(id) {
+		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	err := h.Store.DeleteItem(ctx, user, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return errorResponse(http.StatusNotFound, "not_in_trash")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) response {
+	items, err := h.Store.ListItems(ctx, user)
+	if err != nil {
+		return internal(err)
+	}
+	for _, it := range items {
+		if it.DeletedAt == "" {
+			continue
+		}
+		if err := h.Store.DeleteItem(ctx, user, it.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return internal(err)
+		}
+	}
+	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
