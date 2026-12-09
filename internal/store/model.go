@@ -4,7 +4,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 )
 
 var (
@@ -66,8 +69,13 @@ type Item struct {
 // Store is what the API handlers need. The DynamoDB implementation is Dynamo; tests use Memory.
 type Store interface {
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
+	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
 	GetProfile(ctx context.Context, userID string) (Profile, error)
-	// CreateProfile writes the profile and the prelogin record together; ErrExists if a profile exists.
+	// CreateSignup writes the unverified profile (GSI1PK = UNVERIFIED) and the prelogin record
+	// with the user id, at Cognito sign-up (TLP-001); ErrExists if a profile exists.
+	CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error
+	// CreateProfile sets up the vault on the profile and copies the KDF settings to the
+	// prelogin record (TLP-037); ErrExists if the vault is already set up.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
 
@@ -84,3 +92,9 @@ type Store interface {
 
 // ErrConflict means another device saved a newer version first (TLP-028).
 var ErrConflict = errors.New("version conflict")
+
+// EmailHash is the prelogin key: SHA-256 of the trimmed, lowercased email, hex encoded.
+func EmailHash(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:])
+}
