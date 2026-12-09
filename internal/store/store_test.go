@@ -1,0 +1,124 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+// stores returns the in-memory store and, when TLPASS_DYNAMO_ENDPOINT points at a
+// local DynamoDB (for example moto_server or DynamoDB Local), the Dynamo store on a fresh table.
+func stores(t *testing.T) map[string]Store {
+	out := map[string]Store{"memory": NewMemory()}
+	endpoint := os.Getenv("TLPASS_DYNAMO_ENDPOINT")
+	if endpoint == "" {
+		return out
+	}
+	db := dynamodb.New(dynamodb.Options{
+		Region:       "eu-central-1",
+		BaseEndpoint: aws.String(endpoint),
+		Credentials:  credentials.NewStaticCredentialsProvider("local", "local", ""),
+	})
+	table := fmt.Sprintf("tlpass-test-%d", time.Now().UnixNano())
+	s := func(n string) types.AttributeDefinition {
+		return types.AttributeDefinition{AttributeName: aws.String(n), AttributeType: types.ScalarAttributeTypeS}
+	}
+	_, err := db.CreateTable(context.Background(), &dynamodb.CreateTableInput{
+		TableName:            aws.String(table),
+		AttributeDefinitions: []types.AttributeDefinition{s("PK"), s("SK")},
+		KeySchema: []types.KeySchemaElement{
+			{AttributeName: aws.String("PK"), KeyType: types.KeyTypeHash},
+			{AttributeName: aws.String("SK"), KeyType: types.KeyTypeRange},
+		},
+		BillingMode: types.BillingModePayPerRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out["dynamo"] = &Dynamo{DB: db, Table: table}
+	return out
+}
+
+func TestStoreContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if _, err := s.GetProfile(ctx, "u1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing profile: %v", err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-09T12:00:00Z"}
+			if err := s.CreateProfile(ctx, "u1", "e1", p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateProfile(ctx, "u1", "e1", p); !errors.Is(err, ErrExists) {
+				t.Fatalf("second profile: %v", err)
+			}
+			if kdf, err := s.GetPrelogin(ctx, "e1"); err != nil || kdf != DefaultKDF {
+				t.Fatalf("prelogin %v %v", kdf, err)
+			}
+			if _, err := s.GetPrelogin(ctx, "e2"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("unknown prelogin: %v", err)
+			}
+			if err := s.ConfirmRecovery(ctx, "u1", "2026-12-09T12:01:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ConfirmRecovery(ctx, "nobody", "x"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("confirm missing: %v", err)
+			}
+			got, err := s.GetProfile(ctx, "u1")
+			if err != nil || got.RecoveryConfirmedAt == "" || got.Slots != p.Slots || got.Settings != DefaultSettings {
+				t.Fatalf("profile %+v %v", got, err)
+			}
+
+			it := Item{ID: "i1", Data: "d1", Priority: "high", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: "t1"}
+			if err := s.CreateItem(ctx, "u1", it); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateItem(ctx, "u1", it); !errors.Is(err, ErrExists) {
+				t.Fatalf("duplicate item: %v", err)
+			}
+			it.Version, it.Data = 2, "d2"
+			if _, err := s.UpdateItem(ctx, "u1", it); err != nil {
+				t.Fatal(err)
+			}
+			stale := it
+			stale.Data = "stale"
+			cur, err := s.UpdateItem(ctx, "u1", stale)
+			if !errors.Is(err, ErrConflict) || cur.Data != "d2" || cur.ID != "i1" {
+				t.Fatalf("conflict: %+v %v", cur, err)
+			}
+			if _, err := s.UpdateItem(ctx, "u1", Item{ID: "nope", Version: 2}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("update missing: %v", err)
+			}
+			if err := s.DeleteItem(ctx, "u1", "i1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("delete outside trash: %v", err)
+			}
+			it.Version, it.DeletedAt, it.PurgeAt = 3, "2026-12-09T12:00:00Z", "2027-01-08T12:00:00Z"
+			if _, err := s.UpdateItem(ctx, "u1", it); err != nil {
+				t.Fatal(err)
+			}
+			items, err := s.ListItems(ctx, "u1")
+			if err != nil || len(items) != 1 || items[0].ID != "i1" || items[0].DeletedAt == "" {
+				t.Fatalf("list %+v %v", items, err)
+			}
+			if other, _ := s.ListItems(ctx, "u2"); len(other) != 0 {
+				t.Fatalf("u2 sees %d items", len(other))
+			}
+			if err := s.DeleteItem(ctx, "u1", "i1"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetItem(ctx, "u1", "i1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("after delete: %v", err)
+			}
+		})
+	}
+}

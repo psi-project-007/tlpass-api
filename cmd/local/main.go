@@ -1,0 +1,75 @@
+// Command local serves the API over plain HTTP with an in-memory store, for portal
+// development without AWS. It trusts the X-Local-User header in place of a Cognito
+// token, so it must never be deployed.
+package main
+
+import (
+	"flag"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/api"
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// routeKey turns a request into the API Gateway route key the handler expects.
+func routeKey(method, path string) (string, map[string]string) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 2 && parts[0] == "items" && parts[1] != "trash" {
+		params := map[string]string{"id": parts[1]}
+		parts[1] = "{id}"
+		return method + " /" + strings.Join(parts, "/"), params
+	}
+	return method + " " + path, nil
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8787", "listen address")
+	origin := flag.String("origin", "http://localhost:5173", "allowed CORS origin")
+	flag.Parse()
+
+	h := &api.Handler{Store: store.NewMemory(), Now: time.Now}
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", *origin)
+		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-local-user")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		key, params := routeKey(r.Method, r.URL.Path)
+		query := map[string]string{}
+		for k, v := range r.URL.Query() {
+			query[k] = v[0]
+		}
+		req := events.APIGatewayV2HTTPRequest{
+			RouteKey: key, Body: string(body), PathParameters: params, QueryStringParameters: query,
+		}
+		if email := r.Header.Get("X-Local-User"); email != "" {
+			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
+					Claims: map[string]string{"sub": api.EmailHash(email)[:32], "email": email},
+				},
+			}
+		}
+		res, err := h.Handle(r.Context(), req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for k, v := range res.Headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(res.StatusCode)
+		_, _ = io.WriteString(w, res.Body)
+	})
+
+	log.Printf("local API on http://%s (in-memory, no auth checks)", *addr)
+	log.Fatal(http.ListenAndServe(*addr, nil))
+}

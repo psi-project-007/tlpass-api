@@ -1,0 +1,86 @@
+// Package store keeps profiles and encrypted entries in the TLPass DynamoDB table.
+// It never sees plaintext: data, slots and the recovery verifier hash are opaque strings.
+package store
+
+import (
+	"context"
+	"errors"
+)
+
+var (
+	// ErrNotFound means the record does not exist (or is not in the state the call needs).
+	ErrNotFound = errors.New("not found")
+	// ErrExists means a record that must be new already exists.
+	ErrExists = errors.New("already exists")
+)
+
+// KDF is the key derivation settings shape shared with tlpass-crypto (DEC-019).
+type KDF struct {
+	Type        string `json:"type" dynamodbav:"type"`
+	Memory      int    `json:"memory" dynamodbav:"memory"`
+	Iterations  int    `json:"iterations" dynamodbav:"iterations"`
+	Parallelism int    `json:"parallelism" dynamodbav:"parallelism"`
+}
+
+// DefaultKDF is the minimum tlpass-crypto accepts; unknown emails get it from /prelogin.
+var DefaultKDF = KDF{Type: "argon2id", Memory: 64, Iterations: 3, Parallelism: 4}
+
+// Slots are the Vault Key wrapped under each method.
+type Slots struct {
+	Master   string `json:"master" dynamodbav:"master"`
+	Recovery string `json:"recovery" dynamodbav:"recovery"`
+}
+
+// Settings are the per-account portal settings (TLP-015, TLP-017).
+type Settings struct {
+	AutoLockMinutes int  `json:"autoLockMinutes" dynamodbav:"autoLockMinutes"`
+	LockOnSleep     bool `json:"lockOnSleep" dynamodbav:"lockOnSleep"`
+}
+
+// DefaultSettings apply to a new profile.
+var DefaultSettings = Settings{AutoLockMinutes: 5, LockOnSleep: true}
+
+// Profile is the one record per user (SK = PROFILE).
+type Profile struct {
+	KDF                  KDF      `dynamodbav:"kdf"`
+	Slots                Slots    `dynamodbav:"slots"`
+	RecoveryVerifierHash string   `dynamodbav:"recoveryVerifier"`
+	Settings             Settings `dynamodbav:"settings"`
+	EmailVerifiedAt      string   `dynamodbav:"emailVerifiedAt,omitempty"`
+	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
+	CreatedAt            string   `dynamodbav:"createdAt"`
+}
+
+// Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
+type Item struct {
+	ID            string `json:"id" dynamodbav:"-"`
+	Data          string `json:"data" dynamodbav:"data"`
+	Priority      string `json:"priority" dynamodbav:"priority"`
+	LastChangedAt string `json:"lastChangedAt" dynamodbav:"lastChangedAt"`
+	DeletedAt     string `json:"deletedAt,omitempty" dynamodbav:"deletedAt,omitempty"`
+	PurgeAt       string `json:"purgeAt,omitempty" dynamodbav:"purgeAt,omitempty"`
+	Version       int    `json:"version" dynamodbav:"version"`
+	UpdatedAt     string `json:"updatedAt" dynamodbav:"updatedAt"`
+}
+
+// Store is what the API handlers need. The DynamoDB implementation is Dynamo; tests use Memory.
+type Store interface {
+	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
+	GetProfile(ctx context.Context, userID string) (Profile, error)
+	// CreateProfile writes the profile and the prelogin record together; ErrExists if a profile exists.
+	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
+	ConfirmRecovery(ctx context.Context, userID, at string) error
+
+	ListItems(ctx context.Context, userID string) ([]Item, error)
+	GetItem(ctx context.Context, userID, itemID string) (Item, error)
+	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
+	CreateItem(ctx context.Context, userID string, it Item) error
+	// UpdateItem replaces the item only if its stored version is it.Version-1.
+	// On a version mismatch it returns ErrConflict and the stored item.
+	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
+	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
+	DeleteItem(ctx context.Context, userID, itemID string) error
+}
+
+// ErrConflict means another device saved a newer version first (TLP-028).
+var ErrConflict = errors.New("version conflict")

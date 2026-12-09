@@ -1,0 +1,256 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+// DynamoAPI is the part of the DynamoDB client the store uses.
+type DynamoAPI interface {
+	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
+	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
+	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
+	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+}
+
+// Dynamo is the Store backed by the single TLPass table.
+type Dynamo struct {
+	DB    DynamoAPI
+	Table string
+}
+
+const (
+	profileSK  = "PROFILE"
+	preloginSK = "PRELOGIN"
+	itemPrefix = "ITEM#"
+)
+
+func userPK(userID string) string     { return "USER#" + userID }
+func emailPK(emailHash string) string { return "EMAIL#" + emailHash }
+
+func key(pk, sk string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"PK": &types.AttributeValueMemberS{Value: pk},
+		"SK": &types.AttributeValueMemberS{Value: sk},
+	}
+}
+
+func withKey(av map[string]types.AttributeValue, pk, sk string) map[string]types.AttributeValue {
+	for k, v := range key(pk, sk) {
+		av[k] = v
+	}
+	return av
+}
+
+func isConditionFailed(err error) bool {
+	var ccf *types.ConditionalCheckFailedException
+	if errors.As(err, &ccf) {
+		return true
+	}
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) {
+		for _, r := range tce.CancellationReasons {
+			if aws.ToString(r.Code) == "ConditionalCheckFailed" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *Dynamo) get(ctx context.Context, pk, sk string, out any) error {
+	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: &d.Table, Key: key(pk, sk), ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		return err
+	}
+	if res.Item == nil {
+		return ErrNotFound
+	}
+	return attributevalue.UnmarshalMap(res.Item, out)
+}
+
+type preloginRecord struct {
+	KDF KDF `dynamodbav:"kdf"`
+}
+
+func (d *Dynamo) GetPrelogin(ctx context.Context, emailHash string) (KDF, error) {
+	var r preloginRecord
+	err := d.get(ctx, emailPK(emailHash), preloginSK, &r)
+	return r.KDF, err
+}
+
+func (d *Dynamo) GetProfile(ctx context.Context, userID string) (Profile, error) {
+	var p Profile
+	err := d.get(ctx, userPK(userID), profileSK, &p)
+	return p, err
+}
+
+func (d *Dynamo) CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error {
+	profile, err := attributevalue.MarshalMap(p)
+	if err != nil {
+		return err
+	}
+	prelogin, err := attributevalue.MarshalMap(preloginRecord{KDF: p.KDF})
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Put: &types.Put{
+				TableName:           &d.Table,
+				Item:                withKey(profile, userPK(userID), profileSK),
+				ConditionExpression: aws.String("attribute_not_exists(PK)"),
+			}},
+			{Put: &types.Put{TableName: &d.Table, Item: withKey(prelogin, emailPK(emailHash), preloginSK)}},
+		},
+	})
+	if isConditionFailed(err) {
+		return ErrExists
+	}
+	return err
+}
+
+func (d *Dynamo) ConfirmRecovery(ctx context.Context, userID, at string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET recoveryConfirmedAt = :at"),
+		ConditionExpression:       aws.String("attribute_exists(PK)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func itemFrom(av map[string]types.AttributeValue) (Item, error) {
+	var it Item
+	if err := attributevalue.UnmarshalMap(av, &it); err != nil {
+		return it, err
+	}
+	if sk, ok := av["SK"].(*types.AttributeValueMemberS); ok {
+		it.ID = strings.TrimPrefix(sk.Value, itemPrefix)
+	}
+	return it, nil
+}
+
+func (d *Dynamo) ListItems(ctx context.Context, userID string) ([]Item, error) {
+	out := []Item{}
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+			":sk": &types.AttributeValueMemberS{Value: itemPrefix},
+		},
+	}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			it, err := itemFrom(av)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, it)
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+}
+
+func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {
+	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: &d.Table, Key: key(userPK(userID), itemPrefix+itemID), ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		return Item{}, err
+	}
+	if res.Item == nil {
+		return Item{}, ErrNotFound
+	}
+	return itemFrom(res.Item)
+}
+
+// itemRecord adds the TTL attribute: an item in Trash expires at purgeAt (one TTL attribute per table).
+func itemRecord(userID string, it Item) (map[string]types.AttributeValue, error) {
+	av, err := attributevalue.MarshalMap(it)
+	if err != nil {
+		return nil, err
+	}
+	if it.PurgeAt != "" {
+		t, err := time.Parse(time.RFC3339, it.PurgeAt)
+		if err != nil {
+			return nil, err
+		}
+		av["ttl"], _ = attributevalue.Marshal(t.Unix())
+	}
+	return withKey(av, userPK(userID), itemPrefix+it.ID), nil
+}
+
+func (d *Dynamo) CreateItem(ctx context.Context, userID string, it Item) error {
+	av, err := itemRecord(userID, it)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
+	})
+	if isConditionFailed(err) {
+		return ErrExists
+	}
+	return err
+}
+
+func (d *Dynamo) UpdateItem(ctx context.Context, userID string, it Item) (Item, error) {
+	av, err := itemRecord(userID, it)
+	if err != nil {
+		return Item{}, err
+	}
+	expected, _ := attributevalue.Marshal(it.Version - 1)
+	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName:                 &d.Table,
+		Item:                      av,
+		ConditionExpression:       aws.String("version = :v"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":v": expected},
+	})
+	if isConditionFailed(err) {
+		cur, getErr := d.GetItem(ctx, userID, it.ID)
+		if getErr != nil {
+			return Item{}, getErr
+		}
+		return cur, ErrConflict
+	}
+	if err != nil {
+		return Item{}, err
+	}
+	return it, nil
+}
+
+func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID string) error {
+	_, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), itemPrefix+itemID),
+		ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}

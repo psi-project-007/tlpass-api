@@ -1,0 +1,126 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"sync"
+)
+
+// Memory is an in-memory Store for tests and local runs.
+type Memory struct {
+	mu        sync.Mutex
+	prelogins map[string]KDF
+	profiles  map[string]Profile
+	items     map[string]map[string]Item
+}
+
+// NewMemory returns an empty in-memory store.
+func NewMemory() *Memory {
+	return &Memory{
+		prelogins: map[string]KDF{},
+		profiles:  map[string]Profile{},
+		items:     map[string]map[string]Item{},
+	}
+}
+
+func (m *Memory) GetPrelogin(_ context.Context, emailHash string) (KDF, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.prelogins[emailHash]
+	if !ok {
+		return KDF{}, ErrNotFound
+	}
+	return k, nil
+}
+
+func (m *Memory) GetProfile(_ context.Context, userID string) (Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return Profile{}, ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *Memory) CreateProfile(_ context.Context, userID, emailHash string, p Profile) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.profiles[userID]; ok {
+		return ErrExists
+	}
+	m.profiles[userID] = p
+	m.prelogins[emailHash] = p.KDF
+	return nil
+}
+
+func (m *Memory) ConfirmRecovery(_ context.Context, userID, at string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	p.RecoveryConfirmedAt = at
+	m.profiles[userID] = p
+	return nil
+}
+
+func (m *Memory) ListItems(_ context.Context, userID string) ([]Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Item{}
+	for _, it := range m.items[userID] {
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.items[userID][itemID]
+	if !ok {
+		return Item{}, ErrNotFound
+	}
+	return it, nil
+}
+
+func (m *Memory) CreateItem(_ context.Context, userID string, it Item) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.items[userID] == nil {
+		m.items[userID] = map[string]Item{}
+	}
+	if _, ok := m.items[userID][it.ID]; ok {
+		return ErrExists
+	}
+	m.items[userID][it.ID] = it
+	return nil
+}
+
+func (m *Memory) UpdateItem(_ context.Context, userID string, it Item) (Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.items[userID][it.ID]
+	if !ok {
+		return Item{}, ErrNotFound
+	}
+	if cur.Version != it.Version-1 {
+		return cur, ErrConflict
+	}
+	m.items[userID][it.ID] = it
+	return it, nil
+}
+
+func (m *Memory) DeleteItem(_ context.Context, userID, itemID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.items[userID][itemID]
+	if !ok || cur.DeletedAt == "" {
+		return ErrNotFound
+	}
+	delete(m.items[userID], itemID)
+	return nil
+}

@@ -1,0 +1,202 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+const (
+	userA   = "11111111-aaaa-4aaa-8aaa-111111111111"
+	itemID1 = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	slot    = "v1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	blob    = "v1.BBBBBBBBBBBBBBBB.BBBBBBBBBBBBBBBBBBBBBBBB"
+	verif   = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+)
+
+var fixedNow = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+func newHandler() *Handler {
+	return &Handler{Store: store.NewMemory(), Now: func() time.Time { return fixedNow }}
+}
+
+func call(t *testing.T, h *Handler, routeKey, body string, path map[string]string, claims map[string]string) (int, map[string]any) {
+	t.Helper()
+	req := events.APIGatewayV2HTTPRequest{RouteKey: routeKey, Body: body, PathParameters: path}
+	if claims != nil {
+		req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+			JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: claims},
+		}
+	}
+	res, err := h.Handle(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Headers["Cache-Control"] != "no-store" {
+		t.Errorf("%s: Cache-Control = %q", routeKey, res.Headers["Cache-Control"])
+	}
+	out := map[string]any{}
+	if res.Body != "" {
+		if err := json.Unmarshal([]byte(res.Body), &out); err != nil {
+			t.Fatalf("%s: body %q: %v", routeKey, res.Body, err)
+		}
+	}
+	return res.StatusCode, out
+}
+
+var userClaims = map[string]string{"sub": userA, "email": "Demo@Example.test "}
+
+const profileJSON = `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4},
+	"slots":{"master":"` + slot + `","recovery":"` + slot + `"},"recoveryVerifier":"` + verif + `"}`
+
+func TestPreloginUnknownEmailGetsDefaults(t *testing.T) {
+	h := newHandler()
+	res, err := h.Handle(context.Background(), events.APIGatewayV2HTTPRequest{
+		RouteKey: "GET /prelogin", QueryStringParameters: map[string]string{"email": "nobody@example.test"},
+	})
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("status %d err %v", res.StatusCode, err)
+	}
+	if res.Body != `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4}}` {
+		t.Errorf("body %s", res.Body)
+	}
+}
+
+func TestProtectedRouteNeedsUser(t *testing.T) {
+	status, _ := call(t, newHandler(), "GET /items", "", nil, nil)
+	if status != http.StatusUnauthorized {
+		t.Errorf("status %d", status)
+	}
+}
+
+func TestProfileLifecycle(t *testing.T) {
+	h := newHandler()
+	if s, _ := call(t, h, "GET /profile", "", nil, userClaims); s != http.StatusNotFound {
+		t.Fatalf("before create: %d", s)
+	}
+	s, body := call(t, h, "POST /profile", profileJSON, nil, userClaims)
+	if s != http.StatusOK || body["recoveryConfirmed"] != false {
+		t.Fatalf("create: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusConflict {
+		t.Errorf("second create: %d", s)
+	}
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+		t.Errorf("confirm: %d", s)
+	}
+	_, body = call(t, h, "GET /profile", "", nil, userClaims)
+	if body["recoveryConfirmed"] != true {
+		t.Errorf("after confirm: %v", body)
+	}
+
+	// The prelogin record uses the normalized email.
+	kdf, err := h.Store.GetPrelogin(context.Background(), EmailHash("demo@example.test"))
+	if err != nil || kdf != store.DefaultKDF {
+		t.Errorf("prelogin %v %v", kdf, err)
+	}
+
+	// The server keeps only the hash of the verifier.
+	p, _ := h.Store.GetProfile(context.Background(), userA)
+	if p.RecoveryVerifierHash == verif || len(p.RecoveryVerifierHash) != 64 {
+		t.Errorf("verifier stored as %q", p.RecoveryVerifierHash)
+	}
+}
+
+func TestCreateProfileRejectsWeakKDFAndBadSlots(t *testing.T) {
+	cases := map[string]string{
+		"weak kdf":     `{"kdf":{"type":"argon2id","memory":32,"iterations":3,"parallelism":4},"slots":{"master":"` + slot + `","recovery":"` + slot + `"},"recoveryVerifier":"` + verif + `"}`,
+		"bad slot":     `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4},"slots":{"master":"plain","recovery":"` + slot + `"},"recoveryVerifier":"` + verif + `"}`,
+		"extra field":  `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4},"slots":{"master":"` + slot + `","recovery":"` + slot + `"},"recoveryVerifier":"` + verif + `","email":"x"}`,
+		"bad verifier": `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4},"slots":{"master":"` + slot + `","recovery":"` + slot + `"},"recoveryVerifier":"short"}`,
+	}
+	for name, body := range cases {
+		if s, _ := call(t, newHandler(), "POST /profile", body, nil, userClaims); s != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, s)
+		}
+	}
+	noEmail := map[string]string{"sub": userA}
+	if s, _ := call(t, newHandler(), "POST /profile", profileJSON, nil, noEmail); s != http.StatusBadRequest {
+		t.Errorf("access token: %d", s)
+	}
+}
+
+func itemJSON(version int) string {
+	v, _ := json.Marshal(map[string]any{
+		"id": itemID1, "data": blob, "priority": "high", "lastChangedAt": "2026-12-09T10:00:00Z", "version": version,
+	})
+	return string(v)
+}
+
+func TestItemLifecycle(t *testing.T) {
+	h := newHandler()
+	path := map[string]string{"id": itemID1}
+
+	s, body := call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	if s != http.StatusCreated || body["version"] != 1.0 {
+		t.Fatalf("create: %d %v", s, body)
+	}
+
+	s, body = call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims)
+	if s != http.StatusOK || body["version"] != 2.0 {
+		t.Fatalf("update: %d %v", s, body)
+	}
+
+	// A save based on version 1 now conflicts and returns the stored copy.
+	s, body = call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims)
+	if s != http.StatusConflict || body["item"].(map[string]any)["version"] != 2.0 {
+		t.Fatalf("stale update: %d %v", s, body)
+	}
+
+	// Only an item in Trash can be deleted for good.
+	if s, _ := call(t, h, "DELETE /items/{id}", "", path, userClaims); s != http.StatusNotFound {
+		t.Errorf("delete outside trash: %d", s)
+	}
+	s, body = call(t, h, "POST /items/{id}/trash", "", path, userClaims)
+	if s != http.StatusOK || body["deletedAt"] != "2026-12-09T12:00:00Z" || body["purgeAt"] != "2027-01-08T12:00:00Z" {
+		t.Fatalf("trash: %d %v", s, body)
+	}
+	s, body = call(t, h, "POST /items/{id}/restore", "", path, userClaims)
+	if s != http.StatusOK || body["deletedAt"] != nil || body["version"] != 4.0 {
+		t.Fatalf("restore: %d %v", s, body)
+	}
+	call(t, h, "POST /items/{id}/trash", "", path, userClaims)
+	if s, _ := call(t, h, "DELETE /items/trash", "", nil, userClaims); s != http.StatusNoContent {
+		t.Errorf("empty trash: %d", s)
+	}
+	_, body = call(t, h, "GET /items", "", nil, userClaims)
+	if n := len(body["items"].([]any)); n != 0 {
+		t.Errorf("items after empty trash: %d", n)
+	}
+}
+
+func TestItemsAreSeparatedByUser(t *testing.T) {
+	h := newHandler()
+	call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	other := map[string]string{"sub": "22222222-bbbb-4bbb-8bbb-222222222222"}
+	_, body := call(t, h, "GET /items", "", nil, other)
+	if n := len(body["items"].([]any)); n != 0 {
+		t.Errorf("other user sees %d items", n)
+	}
+	if s, _ := call(t, h, "PUT /items/{id}", itemJSON(1), map[string]string{"id": itemID1}, other); s != http.StatusNotFound {
+		t.Errorf("other user update: %d", s)
+	}
+}
+
+func TestCreateItemValidation(t *testing.T) {
+	bad := []string{
+		`{"id":"not-a-uuid","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`,
+		`{"id":"` + itemID1 + `","data":"plaintext","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`,
+		`{"id":"` + itemID1 + `","data":"` + blob + `","priority":"urgent","lastChangedAt":"2026-12-09T10:00:00Z"}`,
+		`{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"yesterday"}`,
+	}
+	for _, b := range bad {
+		if s, _ := call(t, newHandler(), "POST /items", b, nil, userClaims); s != http.StatusBadRequest {
+			t.Errorf("%s: %d", b, s)
+		}
+	}
+}
