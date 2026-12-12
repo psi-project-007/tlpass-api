@@ -44,8 +44,25 @@ var routes = map[string]route{
 	"DELETE /sessions/current":         (*Handler).endSession,
 }
 
-// Handle is the Lambda entry point.
+// Handle is the Lambda entry point. Whatever a route returns, the response goes out with
+// Cache-Control: no-store, so no browser or proxy keeps an API response (TLP-016, TPASS-170).
 func (h *Handler) Handle(ctx context.Context, req request) (response, error) {
+	res, err := h.route(ctx, req)
+	return noStore(res), err
+}
+
+// noStore returns the response with its own copy of the headers and Cache-Control: no-store.
+func noStore(res response) response {
+	out := make(map[string]string, len(res.Headers)+1)
+	for k, v := range res.Headers {
+		out[k] = v
+	}
+	out["Cache-Control"] = "no-store"
+	res.Headers = out
+	return res
+}
+
+func (h *Handler) route(ctx context.Context, req request) (response, error) {
 	if req.RouteKey == "GET /prelogin" {
 		return h.prelogin(ctx, req), nil
 	}

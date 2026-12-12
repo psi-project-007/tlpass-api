@@ -370,3 +370,49 @@ func TestProfileSettings(t *testing.T) {
 		t.Errorf("after refused bodies %v", got)
 	}
 }
+
+// TPASS-170: every handler, on success and on every error path reached here, answers with
+// Cache-Control: no-store. Routes are read from the routing table, so a new route is covered.
+func TestNoStoreOnAllHandlers(t *testing.T) {
+	keys := []string{"GET /prelogin", "POST /sessions", "GET /unknown"}
+	for k := range routes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	path := map[string]string{"id": itemID1}
+	for _, key := range keys {
+		for name, claims := range map[string]map[string]string{"anonymous": nil, "signed in": userClaims} {
+			for _, body := range []string{"", "{}", "not json"} {
+				h := newHandler()
+				req := events.APIGatewayV2HTTPRequest{RouteKey: key, Body: body, PathParameters: path,
+					QueryStringParameters: map[string]string{"email": "user@example.test"}}
+				if claims != nil {
+					req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+						JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: withSession(t, h, claims)},
+					}
+				}
+				res, err := h.Handle(context.Background(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := res.Headers["Cache-Control"]; got != "no-store" {
+					t.Errorf("%s (%s, body %q): status %d, Cache-Control = %q", key, name, body, res.StatusCode, got)
+				}
+			}
+		}
+	}
+}
+
+func TestNoStoreKeepsOtherHeadersAndCopiesTheMap(t *testing.T) {
+	shared := map[string]string{"Content-Type": "application/json"}
+	res := noStore(response{StatusCode: 200, Headers: shared})
+	if res.Headers["Content-Type"] != "application/json" || res.Headers["Cache-Control"] != "no-store" {
+		t.Fatalf("headers = %v", res.Headers)
+	}
+	if _, changed := shared["Cache-Control"]; changed {
+		t.Fatal("the shared header map was changed")
+	}
+	if res := noStore(response{StatusCode: 204}); res.Headers["Cache-Control"] != "no-store" {
+		t.Fatalf("nil headers: %v", res.Headers)
+	}
+}
