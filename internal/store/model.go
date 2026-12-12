@@ -66,6 +66,19 @@ type Item struct {
 	UpdatedAt     string `json:"updatedAt" dynamodbav:"updatedAt"`
 }
 
+// Session is one sign-in (SK = SESSION#<origin_jti>), recorded by POST /sessions (TLP-009).
+// The record going away ends the session: every authenticated route checks for it.
+type Session struct {
+	ID           string `json:"id" dynamodbav:"-"`
+	Device       string `json:"device" dynamodbav:"device"`
+	Browser      string `json:"browser" dynamodbav:"browser"`
+	Location     string `json:"location" dynamodbav:"location"`
+	CreatedAt    string `json:"createdAt" dynamodbav:"createdAt"`
+	LastActiveAt string `json:"lastActiveAt" dynamodbav:"lastActiveAt"`
+	ExpiresAt    string `json:"expiresAt" dynamodbav:"expiresAt"`
+	TTL          int64  `json:"-" dynamodbav:"ttl"`
+}
+
 // Store is what the API handlers need. The DynamoDB implementation is Dynamo; tests use Memory.
 type Store interface {
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
@@ -88,6 +101,13 @@ type Store interface {
 	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
 	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
 	DeleteItem(ctx context.Context, userID, itemID string) error
+
+	// CreateSession stores a new session; ErrExists if that session id is already recorded.
+	CreateSession(ctx context.Context, userID string, s Session) error
+	// GetSession reads one session record; ErrNotFound once it has been deleted.
+	GetSession(ctx context.Context, userID, sessionID string) (Session, error)
+	// TouchSession sets lastActiveAt; ErrNotFound if the session is gone.
+	TouchSession(ctx context.Context, userID, sessionID, at string) error
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

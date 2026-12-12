@@ -29,9 +29,10 @@ type Dynamo struct {
 }
 
 const (
-	profileSK  = "PROFILE"
-	preloginSK = "PRELOGIN"
-	itemPrefix = "ITEM#"
+	profileSK     = "PROFILE"
+	preloginSK    = "PRELOGIN"
+	itemPrefix    = "ITEM#"
+	sessionPrefix = "SESSION#"
 )
 
 func userPK(userID string) string     { return "USER#" + userID }
@@ -299,6 +300,45 @@ func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID string) error {
 		TableName:           &d.Table,
 		Key:                 key(userPK(userID), itemPrefix+itemID),
 		ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (d *Dynamo) CreateSession(ctx context.Context, userID string, s Session) error {
+	av, err := attributevalue.MarshalMap(s)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName:           &d.Table,
+		Item:                withKey(av, userPK(userID), sessionPrefix+s.ID),
+		ConditionExpression: aws.String("attribute_not_exists(PK)"),
+	})
+	if isConditionFailed(err) {
+		return ErrExists
+	}
+	return err
+}
+
+func (d *Dynamo) GetSession(ctx context.Context, userID, sessionID string) (Session, error) {
+	var s Session
+	if err := d.get(ctx, userPK(userID), sessionPrefix+sessionID, &s); err != nil {
+		return Session{}, err
+	}
+	s.ID = sessionID
+	return s, nil
+}
+
+func (d *Dynamo) TouchSession(ctx context.Context, userID, sessionID, at string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), sessionPrefix+sessionID),
+		UpdateExpression:          aws.String("SET lastActiveAt = :at"),
+		ConditionExpression:       aws.String("attribute_exists(PK)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
 	})
 	if isConditionFailed(err) {
 		return ErrNotFound

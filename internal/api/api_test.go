@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
@@ -30,6 +32,10 @@ func newHandler() *Handler {
 func call(t *testing.T, h *Handler, routeKey, body string, path map[string]string, claims map[string]string) (int, map[string]any) {
 	t.Helper()
 	req := events.APIGatewayV2HTTPRequest{RouteKey: routeKey, Body: body, PathParameters: path}
+	if claims != nil && claims["origin_jti"] == "" {
+		// Most tests are about the route itself: give the caller a live session first.
+		claims = withSession(t, h, claims)
+	}
 	if claims != nil {
 		req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 			JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: claims},
@@ -49,6 +55,20 @@ func call(t *testing.T, h *Handler, routeKey, body string, path map[string]strin
 		}
 	}
 	return res.StatusCode, out
+}
+
+// withSession copies the claims with an origin_jti and records that session in the store.
+func withSession(t *testing.T, h *Handler, claims map[string]string) map[string]string {
+	t.Helper()
+	out := map[string]string{"origin_jti": "jti-" + claims["sub"]}
+	for k, v := range claims {
+		out[k] = v
+	}
+	rec := session.New(out["origin_jti"], "test", "", h.Now())
+	if err := h.Store.CreateSession(context.Background(), out["sub"], rec); err != nil && !errors.Is(err, store.ErrExists) {
+		t.Fatal(err)
+	}
+	return out
 }
 
 var userClaims = map[string]string{"sub": userA, "email": "Demo@Example.test "}

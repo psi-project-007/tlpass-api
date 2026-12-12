@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
@@ -47,12 +48,22 @@ func (h *Handler) Handle(ctx context.Context, req request) (response, error) {
 		return h.prelogin(ctx, req), nil
 	}
 	fn, ok := routes[req.RouteKey]
-	if !ok {
+	if !ok && req.RouteKey != "POST /sessions" {
 		return errorResponse(http.StatusNotFound, "not_found"), nil
 	}
 	user := claim(req, "sub")
 	if user == "" {
 		return errorResponse(http.StatusUnauthorized, "unauthorized"), nil
+	}
+	if req.RouteKey == "POST /sessions" {
+		return h.createSession(ctx, req, user), nil
+	}
+	// Every other authenticated route needs this sign-in's session record (TPASS-135).
+	if err := session.Check(ctx, h.Store, h.Now(), user, claim(req, "origin_jti")); err != nil {
+		if errors.Is(err, session.ErrEnded) {
+			return errorResponse(http.StatusUnauthorized, "session_ended"), nil
+		}
+		return internal(err), nil
 	}
 	return fn(h, ctx, req, user), nil
 }

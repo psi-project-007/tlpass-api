@@ -13,6 +13,7 @@ type Memory struct {
 	signups   map[string]string // user id -> email hash of a sign-up without a vault yet
 	profiles  map[string]Profile
 	items     map[string]map[string]Item
+	sessions  map[string]Session // user id + "/" + session id
 }
 
 // NewMemory returns an empty in-memory store.
@@ -22,6 +23,7 @@ func NewMemory() *Memory {
 		signups:   map[string]string{},
 		profiles:  map[string]Profile{},
 		items:     map[string]map[string]Item{},
+		sessions:  map[string]Session{},
 	}
 }
 
@@ -147,4 +149,45 @@ func (m *Memory) DeleteItem(_ context.Context, userID, itemID string) error {
 	}
 	delete(m.items[userID], itemID)
 	return nil
+}
+
+func (m *Memory) CreateSession(_ context.Context, userID string, s Session) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := userID + "/" + s.ID
+	if _, ok := m.sessions[k]; ok {
+		return ErrExists
+	}
+	m.sessions[k] = s
+	return nil
+}
+
+func (m *Memory) GetSession(_ context.Context, userID, sessionID string) (Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[userID+"/"+sessionID]
+	if !ok {
+		return Session{}, ErrNotFound
+	}
+	return s, nil
+}
+
+func (m *Memory) TouchSession(_ context.Context, userID, sessionID, at string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := userID + "/" + sessionID
+	s, ok := m.sessions[k]
+	if !ok {
+		return ErrNotFound
+	}
+	s.LastActiveAt = at
+	m.sessions[k] = s
+	return nil
+}
+
+// EndSession deletes a session record, as ending it from the sessions list will (test helper).
+func (m *Memory) EndSession(userID, sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, userID+"/"+sessionID)
 }
