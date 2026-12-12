@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.28
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.9
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue v1.21.27
-	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.5
+	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.0
 )
 
 require (
