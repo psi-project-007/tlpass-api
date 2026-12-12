@@ -90,6 +90,23 @@ func TestStoreContract(t *testing.T) {
 			if err != nil || got.RecoveryConfirmedAt == "" || got.Slots != p.Slots || got.Settings != DefaultSettings {
 				t.Fatalf("profile %+v %v", got, err)
 			}
+			// TPASS-166: settings replace the stored map and leave the rest of the profile alone.
+			want := Settings{AutoLockMinutes: 15, LockOnSleep: false}
+			if err := s.UpdateSettings(ctx, "u1", want); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.GetProfile(ctx, "u1"); err != nil || got.Settings != want || got.Slots != p.Slots || got.RecoveryConfirmedAt == "" {
+				t.Fatalf("after settings %+v %v", got, err)
+			}
+			if err := s.UpdateSettings(ctx, "nobody", want); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("settings missing: %v", err)
+			}
+			if err := s.CreateSignup(ctx, "u2", "e2", "2026-12-09T11:59:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.UpdateSettings(ctx, "u2", want); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("settings before setup: %v", err)
+			}
 
 			it := Item{ID: "i1", Data: "d1", Priority: "high", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: "t1"}
 			if err := s.CreateItem(ctx, "u1", it); err != nil {
