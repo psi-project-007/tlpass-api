@@ -134,3 +134,44 @@ func TestStoreContract(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if _, err := s.GetSession(ctx, "u1", "j1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing: %v", err)
+			}
+			if err := s.TouchSession(ctx, "u1", "j1", "2026-12-09T12:01:00Z"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("touch missing: %v", err)
+			}
+			rec := Session{ID: "j1", Device: "Mac", Browser: "Chrome", Location: "Unknown",
+				CreatedAt: "2026-12-09T12:00:00Z", LastActiveAt: "2026-12-09T12:00:00Z",
+				ExpiresAt: "2026-12-16T12:00:00Z", TTL: 1797422400}
+			if err := s.CreateSession(ctx, "u1", rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSession(ctx, "u1", rec); !errors.Is(err, ErrExists) {
+				t.Fatalf("second create: %v", err)
+			}
+			if err := s.TouchSession(ctx, "u1", "j1", "2026-12-09T12:05:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.GetSession(ctx, "u1", "j1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.LastActiveAt = "2026-12-09T12:05:00Z"
+			if got != rec {
+				t.Errorf("got %+v, want %+v", got, rec)
+			}
+			if _, err := s.GetSession(ctx, "u2", "j1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("other user: %v", err)
+			}
+			// Sessions share the user's partition but are not items.
+			if items, err := s.ListItems(ctx, "u1"); err != nil || len(items) != 0 {
+				t.Errorf("items %v %v", items, err)
+			}
+		})
+	}
+}

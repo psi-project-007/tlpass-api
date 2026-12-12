@@ -48,13 +48,19 @@ func main() {
 		for k, v := range r.URL.Query() {
 			query[k] = v[0]
 		}
+		headers := map[string]string{}
+		for k, v := range r.Header {
+			headers[strings.ToLower(k)] = v[0]
+		}
 		req := events.APIGatewayV2HTTPRequest{
-			RouteKey: key, Body: string(body), PathParameters: params, QueryStringParameters: query,
+			RouteKey: key, Body: string(body), PathParameters: params, QueryStringParameters: query, Headers: headers,
 		}
 		if email := r.Header.Get("X-Local-User"); email != "" {
+			// One fixed session per email stands in for Cognito's origin_jti.
+			hash := api.EmailHash(email)
 			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
-					Claims: map[string]string{"sub": api.EmailHash(email)[:32], "email": email},
+					Claims: map[string]string{"sub": hash[:32], "email": email, "origin_jti": "local-" + hash[32:48]},
 				},
 			}
 		}
