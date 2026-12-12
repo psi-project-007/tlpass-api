@@ -108,6 +108,9 @@ type Store interface {
 	GetSession(ctx context.Context, userID, sessionID string) (Session, error)
 	// TouchSession sets lastActiveAt; ErrNotFound if the session is gone.
 	TouchSession(ctx context.Context, userID, sessionID, at string) error
+	// DeleteSession deletes a session record, which ends that sign-in on every route (TLP-006).
+	// Deleting one that is already gone is not an error.
+	DeleteSession(ctx context.Context, userID, sessionID string) error
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

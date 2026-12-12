@@ -185,9 +185,9 @@ func (m *Memory) TouchSession(_ context.Context, userID, sessionID, at string) e
 	return nil
 }
 
-// EndSession deletes a session record, as ending it from the sessions list will (test helper).
-func (m *Memory) EndSession(userID, sessionID string) {
+func (m *Memory) DeleteSession(_ context.Context, userID, sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, userID+"/"+sessionID)
+	return nil
 }

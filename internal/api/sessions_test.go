@@ -111,7 +111,7 @@ func TestRoutesNeedALiveSession(t *testing.T) {
 	}
 
 	// Ending the session (deleting the record) ends access on every route.
-	mem.EndSession(userA, "jti-1")
+	_ = mem.DeleteSession(context.Background(), userA, "jti-1")
 	for route := range routes {
 		if status, _ := callWith(t, h, route, nil, sessionClaims); status != http.StatusUnauthorized {
 			t.Errorf("%s after ending: %d", route, status)
@@ -150,3 +150,31 @@ func TestLastActiveAtMovesAtMostOnceAMinute(t *testing.T) {
 }
 
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
+
+func TestLogoutDeletesTheSession(t *testing.T) {
+	h := newHandler()
+	if status, _ := callWith(t, h, "POST /sessions", nil, sessionClaims); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	// A second sign-in of the same user stays open.
+	other := map[string]string{"sub": userA, "origin_jti": "jti-2"}
+	if status, _ := callWith(t, h, "POST /sessions", nil, other); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+
+	if status, body := callWith(t, h, "DELETE /sessions/current", nil, sessionClaims); status != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("logout: %d %v", status, body)
+	}
+	if _, err := h.Store.GetSession(context.Background(), userA, "jti-1"); err == nil {
+		t.Error("session record still there")
+	}
+	// The same token is refused everywhere afterwards, logout included.
+	for _, route := range []string{"GET /profile", "GET /items", "DELETE /sessions/current"} {
+		if status, body := callWith(t, h, route, nil, sessionClaims); status != http.StatusUnauthorized || body["error"] != "session_ended" {
+			t.Errorf("%s after logout: %d %v", route, status, body)
+		}
+	}
+	if status, _ := callWith(t, h, "GET /items", nil, other); status != http.StatusOK {
+		t.Errorf("other sign-in: %d", status)
+	}
+}

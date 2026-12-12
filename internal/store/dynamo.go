@@ -345,3 +345,11 @@ func (d *Dynamo) TouchSession(ctx context.Context, userID, sessionID, at string)
 	}
 	return err
 }
+
+func (d *Dynamo) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	_, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), sessionPrefix+sessionID),
+	})
+	return err
+}
