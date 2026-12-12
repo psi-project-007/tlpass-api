@@ -33,6 +33,16 @@ func (h *Handler) createSession(ctx context.Context, req request, user string) r
 	return jsonResponse(http.StatusCreated, rec)
 }
 
+// endSession is logout (DELETE /sessions/current, TLP-006): it deletes this sign-in's session
+// record, so every token from this sign-in is refused at once, before it expires. It runs after
+// the session check, so a sign-in that has already ended gets 401 session_ended.
+func (h *Handler) endSession(ctx context.Context, req request, user string) response {
+	if err := h.Store.DeleteSession(ctx, user, claim(req, "origin_jti")); err != nil {
+		return internal(err)
+	}
+	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
 func header(req request, name string) string {
 	for k, v := range req.Headers {
 		if strings.EqualFold(k, name) {

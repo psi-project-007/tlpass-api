@@ -40,6 +40,7 @@ var routes = map[string]route{
 	"POST /items/{id}/trash":           (*Handler).trashItem,
 	"POST /items/{id}/restore":         (*Handler).restoreItem,
 	"DELETE /items/trash":              (*Handler).emptyTrash,
+	"DELETE /sessions/current":         (*Handler).endSession,
 }
 
 // Handle is the Lambda entry point.

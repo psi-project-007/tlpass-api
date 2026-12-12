@@ -172,6 +172,15 @@ func TestSessionContract(t *testing.T) {
 			if items, err := s.ListItems(ctx, "u1"); err != nil || len(items) != 0 {
 				t.Errorf("items %v %v", items, err)
 			}
+			// Deleting ends the session; deleting it again is not an error.
+			for i := 0; i < 2; i++ {
+				if err := s.DeleteSession(ctx, "u1", "j1"); err != nil {
+					t.Fatalf("delete %d: %v", i, err)
+				}
+			}
+			if _, err := s.GetSession(ctx, "u1", "j1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("after delete: %v", err)
+			}
 		})
 	}
 }

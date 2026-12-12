@@ -63,7 +63,7 @@ func TestCheck(t *testing.T) {
 	if err := Check(ctx, s, now.Add(Lifetime), "u1", "j1"); !errors.Is(err, ErrEnded) {
 		t.Errorf("expired: %v", err)
 	}
-	s.EndSession("u1", "j1")
+	_ = s.DeleteSession(context.Background(), "u1", "j1")
 	if err := Check(ctx, s, now.Add(time.Hour), "u1", "j1"); !errors.Is(err, ErrEnded) {
 		t.Errorf("ended: %v", err)
 	}
