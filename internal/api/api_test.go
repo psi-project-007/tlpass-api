@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -312,5 +313,60 @@ func TestCreateItemValidation(t *testing.T) {
 		if s, _ := call(t, newHandler(), "POST /items", b, nil, userClaims); s != http.StatusBadRequest {
 			t.Errorf("%s: %d", b, s)
 		}
+	}
+}
+
+// TPASS-166: PUT /profile/settings takes only the offered periods and a boolean.
+func TestProfileSettings(t *testing.T) {
+	h := newHandler()
+	if s, _ := call(t, h, "PUT /profile/settings", `{"autoLockMinutes":15,"lockOnSleep":false}`, nil, userClaims); s != http.StatusNotFound {
+		t.Fatalf("before setup: %d", s)
+	}
+	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusOK {
+		t.Fatalf("create: %d", s)
+	}
+	// Defaults: 5 minutes and lock on sleep.
+	_, body := call(t, h, "GET /profile", "", nil, userClaims)
+	if got := body["settings"].(map[string]any); got["autoLockMinutes"] != 5.0 || got["lockOnSleep"] != true {
+		t.Fatalf("defaults %v", got)
+	}
+
+	for _, minutes := range []int{1, 5, 15, 30, 60} {
+		in := fmt.Sprintf(`{"autoLockMinutes":%d,"lockOnSleep":%t}`, minutes, minutes%2 == 0)
+		s, body := call(t, h, "PUT /profile/settings", in, nil, userClaims)
+		if s != http.StatusOK || body["autoLockMinutes"] != float64(minutes) {
+			t.Fatalf("%d minutes: %d %v", minutes, s, body)
+		}
+		_, body = call(t, h, "GET /profile", "", nil, userClaims)
+		got := body["settings"].(map[string]any)
+		if got["autoLockMinutes"] != float64(minutes) || got["lockOnSleep"] != (minutes%2 == 0) {
+			t.Fatalf("stored %v for %s", got, in)
+		}
+	}
+
+	bad := []string{
+		`{"autoLockMinutes":0,"lockOnSleep":true}`,
+		`{"autoLockMinutes":10,"lockOnSleep":true}`,
+		`{"autoLockMinutes":-5,"lockOnSleep":true}`,
+		`{"autoLockMinutes":5.5,"lockOnSleep":true}`,
+		`{"autoLockMinutes":"5","lockOnSleep":true}`,
+		`{"autoLockMinutes":5,"lockOnSleep":"yes"}`,
+		`{"autoLockMinutes":5,"lockOnSleep":1}`,
+		`{"autoLockMinutes":5,"lockOnSleep":null}`,
+		`{"autoLockMinutes":5}`,
+		`{"lockOnSleep":true}`,
+		`{"autoLockMinutes":5,"lockOnSleep":true,"never":true}`,
+		`{}`,
+		`not json`,
+	}
+	for _, in := range bad {
+		if s, body := call(t, h, "PUT /profile/settings", in, nil, userClaims); s != http.StatusBadRequest || body["error"] != "invalid_settings" {
+			t.Errorf("%s: %d %v", in, s, body)
+		}
+	}
+	// A refused body changes nothing.
+	_, body = call(t, h, "GET /profile", "", nil, userClaims)
+	if got := body["settings"].(map[string]any); got["autoLockMinutes"] != 60.0 || got["lockOnSleep"] != true {
+		t.Errorf("after refused bodies %v", got)
 	}
 }

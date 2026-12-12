@@ -33,6 +33,7 @@ var routes = map[string]route{
 	"GET /profile":                     (*Handler).getProfile,
 	"POST /profile":                    (*Handler).createProfile,
 	"POST /profile/recovery-confirmed": (*Handler).confirmRecovery,
+	"PUT /profile/settings":            (*Handler).updateSettings,
 	"GET /items":                       (*Handler).listItems,
 	"POST /items":                      (*Handler).createItem,
 	"PUT /items/{id}":                  (*Handler).updateItem,

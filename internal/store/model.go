@@ -91,6 +91,8 @@ type Store interface {
 	// prelogin record (TLP-037); ErrExists if the vault is already set up.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
+	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
+	UpdateSettings(ctx context.Context, userID string, s Settings) error
 
 	ListItems(ctx context.Context, userID string) ([]Item, error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)

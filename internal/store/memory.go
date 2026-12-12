@@ -92,6 +92,18 @@ func (m *Memory) ConfirmRecovery(_ context.Context, userID, at string) error {
 	return nil
 }
 
+func (m *Memory) UpdateSettings(_ context.Context, userID string, s Settings) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	p.Settings = s
+	m.profiles[userID] = p
+	return nil
+}
+
 func (m *Memory) ListItems(_ context.Context, userID string) ([]Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

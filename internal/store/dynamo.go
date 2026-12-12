@@ -187,6 +187,25 @@ func (d *Dynamo) ConfirmRecovery(ctx context.Context, userID, at string) error {
 	return err
 }
 
+// UpdateSettings sets the settings map, only on a profile whose vault is set up.
+func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) error {
+	av, err := attributevalue.Marshal(s)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET settings = :s"),
+		ConditionExpression:       aws.String("attribute_exists(slots.master)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":s": av},
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
 func itemFrom(av map[string]types.AttributeValue) (Item, error) {
 	var it Item
 	if err := attributevalue.UnmarshalMap(av, &it); err != nil {

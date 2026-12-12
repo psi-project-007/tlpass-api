@@ -102,3 +102,31 @@ func (h *Handler) confirmRecovery(ctx context.Context, _ request, user string) r
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
 }
+
+// autoLockChoices are the only auto-lock periods the portal offers (TLP-015).
+var autoLockChoices = map[int]bool{1: true, 5: true, 15: true, 30: true, 60: true}
+
+// settingsBody needs both fields: a missing one is refused rather than reset to a default.
+type settingsBody struct {
+	AutoLockMinutes *int  `json:"autoLockMinutes"`
+	LockOnSleep     *bool `json:"lockOnSleep"`
+}
+
+// updateSettings stores the auto-lock period and the lock-on-sleep switch (TLP-015, TLP-017).
+// Other devices pick them up from GET /profile at their next unlock.
+func (h *Handler) updateSettings(ctx context.Context, req request, user string) response {
+	var body settingsBody
+	if !decode(req, &body) || body.AutoLockMinutes == nil || body.LockOnSleep == nil ||
+		!autoLockChoices[*body.AutoLockMinutes] {
+		return errorResponse(http.StatusBadRequest, "invalid_settings")
+	}
+	settings := store.Settings{AutoLockMinutes: *body.AutoLockMinutes, LockOnSleep: *body.LockOnSleep}
+	err := h.Store.UpdateSettings(ctx, user, settings)
+	if errors.Is(err, store.ErrNotFound) {
+		return errorResponse(http.StatusNotFound, "no_profile")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	return jsonResponse(http.StatusOK, settings)
+}
