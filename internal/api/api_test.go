@@ -89,6 +89,85 @@ func TestPreloginUnknownEmailGetsDefaults(t *testing.T) {
 	}
 }
 
+func prelogin(t *testing.T, h *Handler, email string) events.APIGatewayV2HTTPResponse {
+	t.Helper()
+	res, err := h.Handle(context.Background(), events.APIGatewayV2HTTPRequest{
+		RouteKey: "GET /prelogin", QueryStringParameters: map[string]string{"email": email},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func jsonKeys(t *testing.T, body string) []string {
+	t.Helper()
+	var out map[string]map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	var keys []string
+	for k, inner := range out {
+		keys = append(keys, k)
+		for ik := range inner {
+			keys = append(keys, k+"."+ik)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// TPASS-134: a registered email gets its stored settings; an unknown one, or one whose vault is
+// not set up yet, gets the defaults in the same shape, status and headers.
+func TestPreloginSameShapeForRegisteredAndUnknown(t *testing.T) {
+	h := newHandler()
+	ctx := context.Background()
+	stored := store.KDF{Type: "argon2id", Memory: 128, Iterations: 4, Parallelism: 4}
+	if err := h.Store.CreateSignup(ctx, userA, EmailHash("demo@example.test"), "2026-12-09T12:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.CreateProfile(ctx, userA, EmailHash("demo@example.test"), store.Profile{
+		KDF: stored, Slots: store.Slots{Master: slot, Recovery: slot}, RecoveryVerifierHash: verif,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const otherUser = "22222222-bbbb-4bbb-8bbb-222222222222"
+	if err := h.Store.CreateSignup(ctx, otherUser, EmailHash("pending@example.test"), "2026-12-09T12:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	registered := prelogin(t, h, " Demo@Example.TEST")
+	if registered.Body != `{"kdf":{"type":"argon2id","memory":128,"iterations":4,"parallelism":4}}` {
+		t.Errorf("registered body %s", registered.Body)
+	}
+	for _, email := range []string{"nobody@example.test", "pending@example.test"} {
+		other := prelogin(t, h, email)
+		if other.Body != `{"kdf":{"type":"argon2id","memory":64,"iterations":3,"parallelism":4}}` {
+			t.Errorf("%s body %s", email, other.Body)
+		}
+		if other.StatusCode != registered.StatusCode {
+			t.Errorf("%s status %d, registered %d", email, other.StatusCode, registered.StatusCode)
+		}
+		if got, want := jsonKeys(t, other.Body), jsonKeys(t, registered.Body); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s keys %v, registered %v", email, got, want)
+		}
+		if len(other.Headers) != len(registered.Headers) {
+			t.Errorf("%s headers %v, registered %v", email, other.Headers, registered.Headers)
+		}
+		for k, v := range registered.Headers {
+			if other.Headers[k] != v {
+				t.Errorf("%s header %s = %q, registered %q", email, k, other.Headers[k], v)
+			}
+		}
+	}
+}
+
+func TestPreloginRejectsMissingEmail(t *testing.T) {
+	if res := prelogin(t, newHandler(), ""); res.StatusCode != http.StatusBadRequest {
+		t.Errorf("status %d", res.StatusCode)
+	}
+}
+
 func TestProtectedRouteNeedsUser(t *testing.T) {
 	status, _ := call(t, newHandler(), "GET /items", "", nil, nil)
 	if status != http.StatusUnauthorized {
