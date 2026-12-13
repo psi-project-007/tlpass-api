@@ -95,6 +95,9 @@ type Store interface {
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 
 	ListItems(ctx context.Context, userID string) ([]Item, error)
+	// ListItemsPage returns up to limit items after the item id `after` ("" for the first page),
+	// in id order, and the id to continue after ("" on the last page).
+	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error

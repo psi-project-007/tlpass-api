@@ -25,6 +25,8 @@ type (
 type Handler struct {
 	Store store.Store
 	Now   func() time.Time
+	// PageSize is the GET /items page size; 0 means the default (pageSize).
+	PageSize int
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response

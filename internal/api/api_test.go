@@ -1,12 +1,14 @@
 package api
 
 import (
+	"encoding/base64"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +35,14 @@ func newHandler() *Handler {
 func call(t *testing.T, h *Handler, routeKey, body string, path map[string]string, claims map[string]string) (int, map[string]any) {
 	t.Helper()
 	req := events.APIGatewayV2HTTPRequest{RouteKey: routeKey, Body: body, PathParameters: path}
+	// "GET /items?nextToken=x" sends x as a query parameter on route "GET /items".
+	if route, query, ok := strings.Cut(routeKey, "?"); ok {
+		values, _ := url.ParseQuery(query)
+		req.RouteKey, req.QueryStringParameters = route, map[string]string{}
+		for k := range values {
+			req.QueryStringParameters[k] = values.Get(k)
+		}
+	}
 	if claims != nil && claims["origin_jti"] == "" {
 		// Most tests are about the route itself: give the caller a live session first.
 		claims = withSession(t, h, claims)
@@ -394,6 +404,65 @@ func TestEmptyTrashKeepsActiveItems(t *testing.T) {
 	items := body["items"].([]any)
 	if len(items) != 1 || items[0].(map[string]any)["id"] != active {
 		t.Fatalf("left after empty trash: %v", items)
+	}
+}
+
+// TPASS-186 AC2: GET /items pages with an opaque nextToken, only inside the caller's items.
+func TestListItemsPages(t *testing.T) {
+	h := newHandler()
+	h.PageSize = 2
+	ids := []string{
+		"0b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "2b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+		"3b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "4b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+	}
+	for _, id := range ids {
+		call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	}
+	// Another user's item sorts between ours and must never appear.
+	other := map[string]string{"sub": "22222222-bbbb-4bbb-8bbb-222222222222"}
+	call(t, h, "POST /items", `{"id":"2c9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, other)
+
+	var got []string
+	var pages int
+	token := ""
+	for {
+		route := "GET /items"
+		if token != "" {
+			route += "?nextToken=" + url.QueryEscape(token)
+		}
+		s, body := call(t, h, route, "", nil, userClaims)
+		if s != http.StatusOK {
+			t.Fatalf("page %d: %d %v", pages, s, body)
+		}
+		pages++
+		for _, it := range body["items"].([]any) {
+			got = append(got, it.(map[string]any)["id"].(string))
+		}
+		next, ok := body["nextToken"].(string)
+		if !ok {
+			break
+		}
+		if strings.Contains(next, "-") {
+			t.Errorf("nextToken is not opaque: %s", next)
+		}
+		token = next
+	}
+	if strings.Join(got, ",") != strings.Join(ids, ",") || pages != 3 {
+		t.Fatalf("%d pages: %v", pages, got)
+	}
+
+	// The other user continuing with our token sees only their own items after it.
+	firstToken := base64.RawURLEncoding.EncodeToString([]byte(ids[1]))
+	_, body := call(t, h, "GET /items?nextToken="+firstToken, "", nil, other)
+	items := body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != "2c9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed" {
+		t.Fatalf("other user with our token: %v", items)
+	}
+
+	for _, bad := range []string{"not-base64!", base64.RawURLEncoding.EncodeToString([]byte("USER#someone"))} {
+		if s, _ := call(t, h, "GET /items?nextToken="+url.QueryEscape(bad), "", nil, userClaims); s != http.StatusBadRequest {
+			t.Errorf("token %q: %d", bad, s)
+		}
 	}
 }
 

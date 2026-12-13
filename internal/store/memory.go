@@ -115,6 +115,20 @@ func (m *Memory) ListItems(_ context.Context, userID string) ([]Item, error) {
 	return out, nil
 }
 
+func (m *Memory) ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error) {
+	all, _ := m.ListItems(ctx, userID)
+	out := []Item{}
+	for _, it := range all {
+		if it.ID > after {
+			out = append(out, it)
+		}
+	}
+	if len(out) > limit {
+		return out[:limit], out[limit-1].ID, nil
+	}
+	return out, "", nil
+}
+
 func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

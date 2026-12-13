@@ -22,12 +22,15 @@ func (f *fakeDB) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*dy
 	copied := *in
 	f.queries = append(f.queries, &copied)
 	page := 0
-	if in.ExclusiveStartKey != nil {
-		fmt.Sscan(in.ExclusiveStartKey["page"].(*types.AttributeValueMemberN).Value, &page)
+	if n, ok := in.ExclusiveStartKey["page"].(*types.AttributeValueMemberN); ok {
+		fmt.Sscan(n.Value, &page)
 	}
 	out := &dynamodb.QueryOutput{Items: f.pages[page]}
 	if page+1 < len(f.pages) {
-		out.LastEvaluatedKey = map[string]types.AttributeValue{"page": &types.AttributeValueMemberN{Value: fmt.Sprint(page + 1)}}
+		last := f.pages[page][len(f.pages[page])-1]
+		out.LastEvaluatedKey = map[string]types.AttributeValue{
+			"page": &types.AttributeValueMemberN{Value: fmt.Sprint(page + 1)}, "PK": last["PK"], "SK": last["SK"],
+		}
 	}
 	return out, nil
 }
@@ -93,5 +96,28 @@ func TestTrashSetsAndRestoreClearsTTL(t *testing.T) {
 		if _, ok := db.puts[1].Item[name]; ok {
 			t.Errorf("restore kept %s", name)
 		}
+	}
+}
+
+// TPASS-186 AC2/AC3: one page per call, continuing after the token's item, always in the caller's partition.
+func TestListItemsPageUsesCallerPartition(t *testing.T) {
+	db := &fakeDB{pages: [][]map[string]types.AttributeValue{{record(t, "a"), record(t, "b")}, {record(t, "c")}}}
+	d := &Dynamo{DB: db, Table: "t"}
+	items, next, err := d.ListItemsPage(context.Background(), "u1", "", 2)
+	if err != nil || len(items) != 2 || next != "b" {
+		t.Fatalf("first page: %d items, next %q, %v", len(items), next, err)
+	}
+	if *db.queries[0].Limit != 2 || db.queries[0].ExclusiveStartKey != nil {
+		t.Fatalf("first query %+v", db.queries[0])
+	}
+
+	db.pages = [][]map[string]types.AttributeValue{{record(t, "c")}}
+	items, next, err = d.ListItemsPage(context.Background(), "u1", "b", 2)
+	if err != nil || len(items) != 1 || next != "" {
+		t.Fatalf("last page: %d items, next %q, %v", len(items), next, err)
+	}
+	start := db.queries[1].ExclusiveStartKey
+	if start["PK"].(*types.AttributeValueMemberS).Value != "USER#u1" || start["SK"].(*types.AttributeValueMemberS).Value != "ITEM#b" {
+		t.Fatalf("start key %v", start)
 	}
 }

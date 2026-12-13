@@ -246,6 +246,40 @@ func (d *Dynamo) ListItems(ctx context.Context, userID string) ([]Item, error) {
 	}
 }
 
+// ListItemsPage reads one Query page. The partition always comes from userID, never from
+// the caller's token, so a token can only continue inside the caller's own items.
+func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error) {
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+			":sk": &types.AttributeValueMemberS{Value: itemPrefix},
+		},
+		Limit: aws.Int32(int32(limit)),
+	}
+	if after != "" {
+		in.ExclusiveStartKey = key(userPK(userID), itemPrefix+after)
+	}
+	res, err := d.DB.Query(ctx, in)
+	if err != nil {
+		return nil, "", err
+	}
+	out := []Item{}
+	for _, av := range res.Items {
+		it, err := itemFrom(av)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, it)
+	}
+	next := ""
+	if sk, ok := res.LastEvaluatedKey["SK"].(*types.AttributeValueMemberS); ok && len(out) > 0 {
+		next = strings.TrimPrefix(sk.Value, itemPrefix)
+	}
+	return out, next, nil
+}
+
 func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {
 	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: &d.Table, Key: key(userPK(userID), itemPrefix+itemID), ConsistentRead: aws.Bool(true),

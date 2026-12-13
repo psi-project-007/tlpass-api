@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"regexp"
@@ -34,12 +35,33 @@ func (b itemBody) valid() bool {
 	return len(b.Data) <= maxData && envelope.MatchString(b.Data) && priorities[b.Priority] && err == nil
 }
 
-func (h *Handler) listItems(ctx context.Context, _ request, user string) response {
-	items, err := h.Store.ListItems(ctx, user)
+// pageSize caps one GET /items page; DynamoDB also stops a page at 1 MB (TPASS-186).
+const pageSize = 500
+
+// listItems returns one page of the caller's items. nextToken is opaque to the client
+// (base64url of the last item id); it is present while more items remain.
+func (h *Handler) listItems(ctx context.Context, req request, user string) response {
+	after := ""
+	if token := req.QueryStringParameters["nextToken"]; token != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || !itemID.Match(raw) {
+			return errorResponse(http.StatusBadRequest, "invalid_token")
+		}
+		after = string(raw)
+	}
+	limit := h.PageSize
+	if limit <= 0 {
+		limit = pageSize
+	}
+	items, next, err := h.Store.ListItemsPage(ctx, user, after, limit)
 	if err != nil {
 		return internal(err)
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"items": items})
+	body := map[string]any{"items": items}
+	if next != "" {
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString([]byte(next))
+	}
+	return jsonResponse(http.StatusOK, body)
 }
 
 func (h *Handler) createItem(ctx context.Context, req request, user string) response {
