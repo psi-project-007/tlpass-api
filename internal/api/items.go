@@ -10,8 +10,8 @@ import (
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
-// maxData caps one encrypted entry (name, URL, username, password, notes, history).
-const maxData = 32 * 1024
+// maxData caps one encrypted entry (name, URL, username, password, notes) at 16 KB (TPASS-180).
+const maxData = 16 * 1024
 
 // trashDays is how long an entry stays in Trash before DynamoDB TTL purges it (TLP-029).
 const trashDays = 30

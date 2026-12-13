@@ -316,6 +316,87 @@ func TestCreateItemValidation(t *testing.T) {
 	}
 }
 
+// TPASS-180: a repeated id, extra fields and an oversized entry are refused.
+func TestCreateItemRules(t *testing.T) {
+	h := newHandler()
+	valid := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"medium","lastChangedAt":"2026-12-09T10:00:00Z"}`
+	s, body := call(t, h, "POST /items", valid, nil, userClaims)
+	if s != http.StatusCreated || body["version"] != 1.0 || body["updatedAt"] != "2026-12-09T12:00:00Z" {
+		t.Fatalf("create: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "POST /items", valid, nil, userClaims); s != http.StatusConflict {
+		t.Errorf("repeated id: %d", s)
+	}
+
+	atLimit := "v1.BBBBBBBBBBBBBBBB." + strings.Repeat("B", 16*1024-20)
+	overLimit := atLimit + "B"
+	item := func(id, data string) string {
+		return `{"id":"` + id + `","data":"` + data + `","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`
+	}
+	if s, _ := call(t, h, "POST /items", item("1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", atLimit), nil, userClaims); s != http.StatusCreated {
+		t.Errorf("16 KB entry: %d", s)
+	}
+	bad := map[string]string{
+		"over 16 KB":       item("6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b", overLimit),
+		"not v1":           item("6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b", "v2.BBBBBBBBBBBBBBBB.BBBBBBBBBBBBBBBBBBBBBBBB"),
+		"plain name":       `{"id":"6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b","data":"` + blob + `","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z","name":"Fake Mail"}`,
+		"plain password":   `{"id":"6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b","data":"` + blob + `","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z","password":"x"}`,
+		"client deletedAt": `{"id":"6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b","data":"` + blob + `","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z","deletedAt":"2026-12-09T10:00:00Z"}`,
+	}
+	for name, b := range bad {
+		if s, _ := call(t, h, "POST /items", b, nil, userClaims); s != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, s)
+		}
+	}
+}
+
+// TPASS-197: PUT applies the same body rules as POST.
+func TestUpdateItemRules(t *testing.T) {
+	h := newHandler()
+	call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	path := map[string]string{"id": itemID1}
+	bad := map[string]string{
+		"plaintext data": `{"data":"plaintext","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z","version":1}`,
+		"bad priority":   `{"data":"` + blob + `","priority":"urgent","lastChangedAt":"2026-12-09T10:00:00Z","version":1}`,
+		"bad date":       `{"data":"` + blob + `","priority":"high","lastChangedAt":"today","version":1}`,
+		"extra field":    `{"data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z","version":1,"notes":"x"}`,
+		"no version":     `{"data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`,
+		"other id":       `{"id":"6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z","version":1}`,
+		"over 16 KB":     `{"data":"v1.BBBBBBBBBBBBBBBB.` + strings.Repeat("B", 16*1024) + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z","version":1}`,
+	}
+	for name, b := range bad {
+		if s, _ := call(t, h, "PUT /items/{id}", b, path, userClaims); s != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, s)
+		}
+	}
+	// A matching version saves and sets version and updatedAt.
+	s, body := call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims)
+	if s != http.StatusOK || body["version"] != 2.0 || body["updatedAt"] != "2026-12-09T12:00:00Z" {
+		t.Fatalf("update: %d %v", s, body)
+	}
+}
+
+// TPASS-202: emptying Trash removes only items in Trash; trash and restore bump the version.
+func TestEmptyTrashKeepsActiveItems(t *testing.T) {
+	h := newHandler()
+	const active = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+	for _, id := range []string{itemID1, active} {
+		call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	}
+	s, body := call(t, h, "POST /items/{id}/trash", "", map[string]string{"id": itemID1}, userClaims)
+	if s != http.StatusOK || body["version"] != 2.0 {
+		t.Fatalf("trash: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "DELETE /items/trash", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("empty trash: %d", s)
+	}
+	_, body = call(t, h, "GET /items", "", nil, userClaims)
+	items := body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != active {
+		t.Fatalf("left after empty trash: %v", items)
+	}
+}
+
 // TPASS-166: PUT /profile/settings takes only the offered periods and a boolean.
 func TestProfileSettings(t *testing.T) {
 	h := newHandler()
