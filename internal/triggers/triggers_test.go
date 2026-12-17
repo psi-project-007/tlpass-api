@@ -106,7 +106,7 @@ func TestPreSignUpSendsACode(t *testing.T) {
 	if len(m.to) != 1 {
 		t.Fatalf("emailed a .test address: %v", m.to)
 	}
-	if _, err := mem.GetTestCode(context.Background(), store.EmailHash("a@example.test"), h.Now()); err != nil {
+	if _, err := mem.GetTestCode(context.Background(), "a@example.test", h.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

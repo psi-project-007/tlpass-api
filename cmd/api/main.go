@@ -25,8 +25,8 @@ func main() {
 		Now:   time.Now,
 		// BREVO_KEY_PARAM names the SSM SecureString with the Brevo key (TPASS-125).
 		Mail: mail.FromEnv(ssm.NewFromConfig(cfg), os.Getenv("BREVO_KEY_PARAM"), os.Getenv("MAIL_FROM")),
-		// Only the dev stack sets TEST_INBOX=1 (GET /test-inbox for .test addresses).
-		TestInbox: os.Getenv("TEST_INBOX") == "1",
+		// Only the dev stack sets TEST_MAILBOX=on (GET /test-inbox for .test addresses).
+		TestInbox: os.Getenv("TEST_MAILBOX") == "on",
 	}
 	lambda.Start(h.Handle)
 }

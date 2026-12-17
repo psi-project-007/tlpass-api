@@ -67,7 +67,7 @@ func (h *Handler) testInbox(ctx context.Context, req request) response {
 	if !h.TestInbox || !validEmail(email) || !verify.IsTestAddress(email) {
 		return errorResponse(http.StatusNotFound, "not_found")
 	}
-	code, err := h.Store.GetTestCode(ctx, store.EmailHash(email), h.Now())
+	code, err := h.Store.GetTestCode(ctx, email, h.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_found")
 	}

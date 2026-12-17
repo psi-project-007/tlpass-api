@@ -195,7 +195,7 @@ func TestTestAddressesUseTheTestInbox(t *testing.T) {
 	if err := s.Deliver(ctx, "e2e-1@example.test", "123456"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("e2e-1@example.test"), *now); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Store.GetTestCode(ctx, "e2e-1@example.test", *now); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("stored with the test inbox off: %v", err)
 	}
 	if n := len(s.Mail.(*fakeMail).out); n != 0 {
@@ -206,16 +206,16 @@ func TestTestAddressesUseTheTestInbox(t *testing.T) {
 	if err := s.Deliver(ctx, "e2e-1@example.test", "123456"); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := s.Store.GetTestCode(ctx, store.EmailHash("E2E-1@example.test"), *now); err != nil || c != "123456" {
+	if c, err := s.Store.GetTestCode(ctx, "E2E-1@example.test", *now); err != nil || c != "123456" {
 		t.Fatalf("test inbox %q %v", c, err)
 	}
-	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("e2e-1@example.test"), now.Add(TestInboxTTL)); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Store.GetTestCode(ctx, "e2e-1@example.test", now.Add(store.TestMailTTL)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("readable after a day: %v", err)
 	}
 	if err := s.Deliver(ctx, "a@example.com", "654321"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("a@example.com"), *now); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Store.GetTestCode(ctx, "a@example.com", *now); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("a real address went to the test inbox")
 	}
 	if n := len(s.Mail.(*fakeMail).out); n != 1 {

@@ -189,7 +189,7 @@ func TestTestInboxIsOffByDefaultAndTestOnly(t *testing.T) {
 			res, _ := h.Handle(ctx, request{RouteKey: "GET /test-inbox", QueryStringParameters: map[string]string{"email": email}})
 			return res.StatusCode
 		}
-		_, stored := h.Store.GetTestCode(ctx, store.EmailHash(signupEmail), h.Now())
+		_, stored := h.Store.GetTestCode(ctx, signupEmail, h.Now())
 		if !on {
 			if !errors.Is(stored, store.ErrNotFound) {
 				t.Fatalf("off: a code was stored (%v)", stored)
@@ -206,7 +206,7 @@ func TestTestInboxIsOffByDefaultAndTestOnly(t *testing.T) {
 		if s := get(signupEmail); s != http.StatusNotFound {
 			t.Fatalf("after a day: %d", s)
 		}
-		_ = h.Store.PutTestCode(ctx, store.EmailHash("real@example.com"), "123456", h.Now().Add(time.Hour))
+		_ = h.Store.PutTestCode(ctx, "real@example.com", "123456", h.Now())
 		if s := get("real@example.com"); s != http.StatusNotFound {
 			t.Fatalf("real address: %d", s)
 		}

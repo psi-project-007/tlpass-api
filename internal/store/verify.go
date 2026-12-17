@@ -63,12 +63,12 @@ type VerifyStore interface {
 	ListUnverified(ctx context.Context, before string) ([]Unverified, error)
 	// DeleteAccount removes every record of a user and the prelogin record of the email.
 	DeleteAccount(ctx context.Context, userID, emailHash string) error
-	// PutTestCode and GetTestCode keep the last code sent to a reserved .test address,
-	// so end-to-end tests can read it; they are never used for any other address.
-	// The record expires at `expires` (DynamoDB ttl), and GetTestCode treats it as gone from
-	// then on, since TTL deletion can lag.
-	PutTestCode(ctx context.Context, emailHash, code string, expires time.Time) error
-	GetTestCode(ctx context.Context, emailHash string, now time.Time) (string, error)
+	// PutTestCode stores a code sent to a reserved .test address as a TESTMAIL#<address>
+	// item (SK = send time, ttl = a day later) instead of sending it (TPASS-125 AC3).
+	// GetTestCode returns the newest one still within its day: TTL deletion can lag. The
+	// address is normalized (trimmed, lower case).
+	PutTestCode(ctx context.Context, address, code string, at time.Time) error
+	GetTestCode(ctx context.Context, address string, now time.Time) (string, error)
 }
 
 // ---- Memory ----
@@ -201,7 +201,6 @@ func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) erro
 	}
 	if owned {
 		delete(m.prelogins, emailHash)
-		delete(m.testCodes, emailHash)
 	}
 	for k := range m.sessions {
 		if strings.HasPrefix(k, userID+"/") {
@@ -211,17 +210,22 @@ func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) erro
 	return nil
 }
 
-func (m *Memory) PutTestCode(_ context.Context, emailHash, code string, expires time.Time) error {
+// TestMailTTL is how long a TESTMAIL item lives (TPASS-125 step 3).
+const TestMailTTL = 24 * time.Hour
+
+func normalizeAddress(a string) string { return strings.ToLower(strings.TrimSpace(a)) }
+
+func (m *Memory) PutTestCode(_ context.Context, address, code string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.testCodes[emailHash] = testCode{code: code, expires: expires}
+	m.testCodes[normalizeAddress(address)] = testCode{code: code, expires: at.Add(TestMailTTL)}
 	return nil
 }
 
-func (m *Memory) GetTestCode(_ context.Context, emailHash string, now time.Time) (string, error) {
+func (m *Memory) GetTestCode(_ context.Context, address string, now time.Time) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.testCodes[emailHash]
+	c, ok := m.testCodes[normalizeAddress(address)]
 	if !ok || !now.Before(c.expires) {
 		return "", ErrNotFound
 	}
@@ -236,8 +240,7 @@ type testCode struct {
 // ---- Dynamo ----
 
 const (
-	testInboxSK = "TESTINBOX"
-	gsi1        = "GSI1"
+	gsi1 = "GSI1"
 )
 
 type signupRecord struct {
@@ -449,20 +452,16 @@ func (d *Dynamo) DeleteAccount(ctx context.Context, userID, emailHash string) er
 	return nil
 }
 
-// deleteEmailRecords removes an email's prelogin and test-inbox records together, but only
-// while the prelogin still points at userID (or is already gone, after a partial run). If
-// the email has signed up again meanwhile, its records belong to the new account and stay.
+// deleteEmailRecords removes an email's prelogin record, but only while it still points at
+// userID (or is already gone, after a partial run). If the email has signed up again
+// meanwhile, the record belongs to the new account and stays. TESTMAIL items are left to
+// their one-day ttl, long gone by the time an account is 15 days stale.
 func (d *Dynamo) deleteEmailRecords(ctx context.Context, userID, emailHash string) error {
-	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{
-			{Delete: &types.Delete{
-				TableName:                 &d.Table,
-				Key:                       key(emailPK(emailHash), preloginSK),
-				ConditionExpression:       aws.String("attribute_not_exists(PK) OR userId = :u"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{":u": &types.AttributeValueMemberS{Value: userID}},
-			}},
-			{Delete: &types.Delete{TableName: &d.Table, Key: key(emailPK(emailHash), testInboxSK)}},
-		},
+	_, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(emailPK(emailHash), preloginSK),
+		ConditionExpression:       aws.String("attribute_not_exists(PK) OR userId = :u"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":u": &types.AttributeValueMemberS{Value: userID}},
 	})
 	if isConditionFailed(err) {
 		return nil
@@ -475,23 +474,39 @@ func isProfileKey(k map[string]types.AttributeValue) bool {
 	return ok && sk.Value == profileSK
 }
 
-func (d *Dynamo) PutTestCode(ctx context.Context, emailHash, code string, expires time.Time) error {
+func testMailPK(address string) string { return "TESTMAIL#" + normalizeAddress(address) }
+
+func (d *Dynamo) PutTestCode(ctx context.Context, address, code string, at time.Time) error {
 	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: &d.Table,
 		Item: withKey(map[string]types.AttributeValue{
 			"code": &types.AttributeValueMemberS{Value: code},
-			"ttl":  &types.AttributeValueMemberN{Value: strconv.FormatInt(expires.Unix(), 10)},
-		}, emailPK(emailHash), testInboxSK),
+			"ttl":  &types.AttributeValueMemberN{Value: strconv.FormatInt(at.Add(TestMailTTL).Unix(), 10)},
+		}, testMailPK(address), at.UTC().Format(time.RFC3339Nano)),
 	})
 	return err
 }
 
-func (d *Dynamo) GetTestCode(ctx context.Context, emailHash string, now time.Time) (string, error) {
+func (d *Dynamo) GetTestCode(ctx context.Context, address string, now time.Time) (string, error) {
+	res, err := d.DB.Query(ctx, &dynamodb.QueryInput{
+		TableName:                 &d.Table,
+		KeyConditionExpression:    aws.String("PK = :pk"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": &types.AttributeValueMemberS{Value: testMailPK(address)}},
+		ScanIndexForward:          aws.Bool(false), // newest first
+		Limit:                     aws.Int32(1),
+		ConsistentRead:            aws.Bool(true),
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Items) == 0 {
+		return "", ErrNotFound
+	}
 	var r struct {
 		Code string `dynamodbav:"code"`
 		TTL  int64  `dynamodbav:"ttl"`
 	}
-	if err := d.get(ctx, emailPK(emailHash), testInboxSK, &r); err != nil {
+	if err := attributevalue.UnmarshalMap(res.Items[0], &r); err != nil {
 		return "", err
 	}
 	if r.TTL <= now.Unix() {
