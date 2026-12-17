@@ -114,9 +114,9 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 }
 
 // createItems saves up to 25 new entries in one call, for CSV import (TPASS-210). The store
-// writes them with BatchWriteItem and leaves ids that are already stored untouched, so sending
-// a batch again reports those under "existing". When the write fails part way, the answer is
-// 500 batch_incomplete and still lists the entries that were saved, so the browser can count them.
+// writes them in one create-only transaction, so ids that are already stored are never
+// overwritten and are reported under "existing". When the write fails, the answer is
+// 500 batch_incomplete and lists whatever was saved (none, as the write is all or nothing).
 func (h *Handler) createItems(ctx context.Context, req request, user string) response {
 	var body struct {
 		Items []itemBody `json:"items"`

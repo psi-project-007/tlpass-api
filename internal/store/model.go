@@ -104,8 +104,8 @@ type Store interface {
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
-	// CreateItems stores up to 25 new items at version 1 (CSV import, TPASS-210). Ids already
-	// stored are left untouched and returned in existing. On an error, saved lists the items
+	// CreateItems stores up to 25 new items at version 1 (CSV import, TPASS-210), create-only like
+	// CreateItem. Ids already stored are left untouched and returned in existing. On an error, saved lists the items
 	// written before it, so the caller can report them.
 	CreateItems(ctx context.Context, userID string, items []Item) (saved []Item, existing []string, err error)
 	// UpdateItem replaces the item only if its stored version is it.Version-1.
