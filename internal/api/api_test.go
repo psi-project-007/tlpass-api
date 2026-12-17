@@ -1,14 +1,14 @@
 package api
 
 import (
-	"encoding/base64"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"net/url"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +30,22 @@ var fixedNow = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 func newHandler() *Handler {
 	return &Handler{Store: store.NewMemory(), Now: func() time.Time { return fixedNow }}
+}
+
+const userB = "22222222-bbbb-4bbb-8bbb-222222222222"
+
+// newVerifiedHandler is newHandler with set-up, email-verified profiles for userA and userB,
+// so item tests are about the item routes and not the TLP-002 guard.
+func newVerifiedHandler(t *testing.T) *Handler {
+	t.Helper()
+	h := newHandler()
+	for _, u := range []string{userA, userB} {
+		p := store.Profile{EmailVerifiedAt: "2026-12-09T09:00:00Z", CreatedAt: "2026-12-09T09:00:00Z"}
+		if err := h.Store.CreateProfile(context.Background(), u, store.EmailHash(u+"@example.test"), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h
 }
 
 func call(t *testing.T, h *Handler, routeKey, body string, path map[string]string, claims map[string]string) (int, map[string]any) {
@@ -258,7 +274,7 @@ func itemJSON(version int) string {
 }
 
 func TestItemLifecycle(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	path := map[string]string{"id": itemID1}
 
 	s, body := call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
@@ -300,9 +316,9 @@ func TestItemLifecycle(t *testing.T) {
 }
 
 func TestItemsAreSeparatedByUser(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
-	other := map[string]string{"sub": "22222222-bbbb-4bbb-8bbb-222222222222"}
+	other := map[string]string{"sub": userB}
 	_, body := call(t, h, "GET /items", "", nil, other)
 	if n := len(body["items"].([]any)); n != 0 {
 		t.Errorf("other user sees %d items", n)
@@ -328,7 +344,7 @@ func TestCreateItemValidation(t *testing.T) {
 
 // TPASS-180: a repeated id, extra fields and an oversized entry are refused.
 func TestCreateItemRules(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	valid := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"medium","lastChangedAt":"2026-12-09T10:00:00Z"}`
 	s, body := call(t, h, "POST /items", valid, nil, userClaims)
 	if s != http.StatusCreated || body["version"] != 1.0 || body["updatedAt"] != "2026-12-09T12:00:00Z" {
@@ -362,7 +378,7 @@ func TestCreateItemRules(t *testing.T) {
 
 // TPASS-197: PUT applies the same body rules as POST.
 func TestUpdateItemRules(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
 	path := map[string]string{"id": itemID1}
 	bad := map[string]string{
@@ -388,7 +404,7 @@ func TestUpdateItemRules(t *testing.T) {
 
 // TPASS-202: emptying Trash removes only items in Trash; trash and restore bump the version.
 func TestEmptyTrashKeepsActiveItems(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	const active = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
 	for _, id := range []string{itemID1, active} {
 		call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
@@ -409,7 +425,7 @@ func TestEmptyTrashKeepsActiveItems(t *testing.T) {
 
 // TPASS-186 AC2: GET /items pages with an opaque nextToken, only inside the caller's items.
 func TestListItemsPages(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	h.PageSize = 2
 	ids := []string{
 		"0b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "2b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
@@ -419,7 +435,7 @@ func TestListItemsPages(t *testing.T) {
 		call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
 	}
 	// Another user's item sorts between ours and must never appear.
-	other := map[string]string{"sub": "22222222-bbbb-4bbb-8bbb-222222222222"}
+	other := map[string]string{"sub": userB}
 	call(t, h, "POST /items", `{"id":"2c9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, other)
 
 	var got []string
@@ -564,5 +580,46 @@ func TestNoStoreKeepsOtherHeadersAndCopiesTheMap(t *testing.T) {
 	}
 	if res := noStore(response{StatusCode: 204}); res.Headers["Cache-Control"] != "no-store" {
 		t.Fatalf("nil headers: %v", res.Headers)
+	}
+}
+
+// TPASS-180 AC3 (TLP-002 guard): entry writes are refused until the email is verified,
+// with or without a set-up vault, and accepted once emailVerifiedAt is set.
+func TestItemWritesNeedVerifiedEmail(t *testing.T) {
+	h := newHandler()
+	create := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`
+	path := map[string]string{"id": itemID1}
+
+	// No profile yet: the Cognito sign-up record only.
+	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash("demo@example.test"), "2026-12-09T09:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	s, body := call(t, h, "POST /items", create, nil, userClaims)
+	if s != http.StatusForbidden || body["error"] != "email_unverified" {
+		t.Fatalf("no profile: %d %v", s, body)
+	}
+
+	// A set-up vault whose email is still unverified.
+	p := store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}
+	if err := h.Store.CreateProfile(context.Background(), userA, store.EmailHash("demo@example.test"), p); err != nil {
+		t.Fatal(err)
+	}
+	if s, body := call(t, h, "POST /items", create, nil, userClaims); s != http.StatusForbidden || body["error"] != "email_unverified" {
+		t.Fatalf("unverified create: %d %v", s, body)
+	}
+	if s, body := call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims); s != http.StatusForbidden || body["error"] != "email_unverified" {
+		t.Fatalf("unverified update: %d %v", s, body)
+	}
+	if _, body := call(t, h, "GET /items", "", nil, userClaims); len(body["items"].([]any)) != 0 {
+		t.Fatalf("an unverified write was stored: %v", body)
+	}
+
+	// Verified: the same writes go through.
+	h2 := newVerifiedHandler(t)
+	if s, _ := call(t, h2, "POST /items", create, nil, userClaims); s != http.StatusCreated {
+		t.Fatalf("verified create: %d", s)
+	}
+	if s, _ := call(t, h2, "PUT /items/{id}", itemJSON(1), path, userClaims); s != http.StatusOK {
+		t.Fatalf("verified update: %d", s)
 	}
 }

@@ -79,7 +79,8 @@ func (h *Handler) createProfile(ctx context.Context, req request, user string) r
 		Slots:                body.Slots,
 		RecoveryVerifierHash: hex.EncodeToString(sum[:]),
 		Settings:             store.DefaultSettings,
-		// Email verification (TLP-002) is deferred for the demo (DEC-024).
+		// Stand-in until POST /verify-email (TPASS-127) sets this instead; entry writes
+		// are refused while it is empty (TPASS-180 AC3).
 		EmailVerifiedAt: now,
 		CreatedAt:       now,
 	})

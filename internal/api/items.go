@@ -64,10 +64,29 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 	return jsonResponse(http.StatusOK, body)
 }
 
+// requireVerified refuses entry writes until the email is verified (TLP-002 guard,
+// TPASS-180 AC3): 403 email_unverified while the profile is missing or has no
+// emailVerifiedAt. It returns nil when the write may go ahead.
+func (h *Handler) requireVerified(ctx context.Context, user string) *response {
+	p, err := h.Store.GetProfile(ctx, user)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		res := internal(err)
+		return &res
+	}
+	if err != nil || p.EmailVerifiedAt == "" {
+		res := errorResponse(http.StatusForbidden, "email_unverified")
+		return &res
+	}
+	return nil
+}
+
 func (h *Handler) createItem(ctx context.Context, req request, user string) response {
 	var body itemBody
 	if !decode(req, &body) || !itemID.MatchString(body.ID) || !body.valid() {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
 	}
 	it := store.Item{
 		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
@@ -105,6 +124,9 @@ func (h *Handler) updateItem(ctx context.Context, req request, user string) resp
 	if !decode(req, &body) || !itemID.MatchString(id) || (body.ID != "" && body.ID != id) ||
 		body.Version < 1 || !body.valid() {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
 	}
 	cur, err := h.Store.GetItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
