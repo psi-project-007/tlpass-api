@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -80,7 +81,16 @@ func (h *Handler) requireVerified(ctx context.Context, user string) *response {
 	return nil
 }
 
+// maxBatch caps one CSV import call: POST /items with {"items": [...]} (TLP-031, TPASS-210).
+const maxBatch = 25
+
 func (h *Handler) createItem(ctx context.Context, req request, user string) response {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal([]byte(req.Body), &probe) == nil {
+		if _, ok := probe["items"]; ok {
+			return h.createItems(ctx, req, user)
+		}
+	}
 	var body itemBody
 	if !decode(req, &body) || !itemID.MatchString(body.ID) || !body.valid() {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
@@ -100,6 +110,45 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 		return internal(err)
 	}
 	return jsonResponse(http.StatusCreated, it)
+}
+
+// createItems saves up to 25 new entries in one call, for CSV import. Each is written on its own
+// with the same create-only condition as a single POST, so a stopped import keeps what was saved,
+// and sending a batch again reports those ids under "existing" instead of failing.
+func (h *Handler) createItems(ctx context.Context, req request, user string) response {
+	var body struct {
+		Items []itemBody `json:"items"`
+	}
+	if !decode(req, &body) || len(body.Items) == 0 || len(body.Items) > maxBatch {
+		return errorResponse(http.StatusBadRequest, "invalid_batch")
+	}
+	seen := make(map[string]bool, len(body.Items))
+	for _, b := range body.Items {
+		if !itemID.MatchString(b.ID) || !b.valid() || seen[b.ID] {
+			return errorResponse(http.StatusBadRequest, "invalid_item")
+		}
+		seen[b.ID] = true
+	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
+	created, existing := []store.Item{}, []string{}
+	for _, b := range body.Items {
+		it := store.Item{
+			ID: b.ID, Data: b.Data, Priority: b.Priority, LastChangedAt: b.LastChangedAt,
+			Version: 1, UpdatedAt: h.now(),
+		}
+		err := h.Store.CreateItem(ctx, user, it)
+		switch {
+		case errors.Is(err, store.ErrExists):
+			existing = append(existing, b.ID)
+		case err != nil:
+			return internal(err)
+		default:
+			created = append(created, it)
+		}
+	}
+	return jsonResponse(http.StatusCreated, map[string]any{"items": created, "existing": existing})
 }
 
 // save writes it as the next version after `from`, or answers 409 with the stored copy (TLP-028).
