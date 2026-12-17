@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -40,16 +41,20 @@ type VerifyStore interface {
 	FindUser(ctx context.Context, emailHash string) (string, error)
 	// GetVerification returns the code state and, once verified, emailVerifiedAt.
 	GetVerification(ctx context.Context, userID string) (Verification, string, error)
-	// SetVerification replaces the code state; ErrVerified once the email is verified,
-	// ErrNotFound without a sign-up record.
-	SetVerification(ctx context.Context, userID string, v Verification) error
+	// SetVerification replaces the code state prev with next. It fails with ErrConflict when
+	// the stored code is no longer prev's (another resend got there first), so only one
+	// caller reserves each resend; ErrVerified once the email is verified, ErrNotFound
+	// without a sign-up record.
+	SetVerification(ctx context.Context, userID string, prev, next Verification) error
 	// FailAttempt adds one wrong try to the code whose hash is codeHash. It changes nothing
 	// when that code has been replaced or the email verified meanwhile (ErrConflict).
 	FailAttempt(ctx context.Context, userID, codeHash string) error
 	// VerifyEmail sets emailVerifiedAt, drops the code and takes the record out of the
-	// UNVERIFIED index; ErrVerified if it was already verified, ErrConflict once the cleanup
-	// has claimed the account.
-	VerifyEmail(ctx context.Context, userID, at string) error
+	// UNVERIFIED index, but only while the stored code is still codeHash with fewer than
+	// maxAttempts wrong tries: a resend revokes a check of the old code still in flight.
+	// ErrVerified if it was already verified; ErrConflict when the code was replaced or used
+	// up, or once the cleanup has claimed the account.
+	VerifyEmail(ctx context.Context, userID, codeHash string, maxAttempts int, at string) error
 	// ClaimCleanup marks a still unverified account as being deleted, so verification can no
 	// longer succeed for it; ErrVerified if it was verified first. Repeating a claim is fine.
 	ClaimCleanup(ctx context.Context, userID, at string) error
@@ -94,7 +99,7 @@ func (m *Memory) GetVerification(_ context.Context, userID string) (Verification
 	return r.v, r.verifiedAt, nil
 }
 
-func (m *Memory) SetVerification(_ context.Context, userID string, v Verification) error {
+func (m *Memory) SetVerification(_ context.Context, userID string, prev, next Verification) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.verify[userID]
@@ -104,7 +109,10 @@ func (m *Memory) SetVerification(_ context.Context, userID string, v Verificatio
 	if r.verifiedAt != "" {
 		return ErrVerified
 	}
-	r.v = v
+	if r.v.CodeHash != prev.CodeHash || r.v.SentAt != prev.SentAt {
+		return ErrConflict
+	}
+	r.v = next
 	m.verify[userID] = r
 	return nil
 }
@@ -138,7 +146,7 @@ func (m *Memory) ClaimCleanup(_ context.Context, userID, at string) error {
 	return nil
 }
 
-func (m *Memory) VerifyEmail(_ context.Context, userID, at string) error {
+func (m *Memory) VerifyEmail(_ context.Context, userID, codeHash string, maxAttempts int, at string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.verify[userID]
@@ -148,7 +156,7 @@ func (m *Memory) VerifyEmail(_ context.Context, userID, at string) error {
 	if r.verifiedAt != "" {
 		return ErrVerified
 	}
-	if r.cleanupAt != "" {
+	if r.cleanupAt != "" || r.v.CodeHash != codeHash || r.v.Attempts >= maxAttempts {
 		return ErrConflict
 	}
 	r.verifiedAt, r.v = at, Verification{}
@@ -243,10 +251,23 @@ func (d *Dynamo) GetVerification(ctx context.Context, userID string) (Verificati
 	return r.Verification, r.EmailVerifiedAt, nil
 }
 
-func (d *Dynamo) SetVerification(ctx context.Context, userID string, v Verification) error {
-	vals, err := attributevalue.MarshalMap(map[string]any{
+func (d *Dynamo) SetVerification(ctx context.Context, userID string, prev, v Verification) error {
+	m := map[string]any{
 		":h": v.CodeHash, ":e": v.ExpiresAt, ":a": v.Attempts, ":s": v.SentAt, ":d": v.SentDay, ":c": v.SentCount,
-	})
+	}
+	// The write goes through only while the stored code is still prev's.
+	cond := "attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"
+	for _, c := range []struct{ attr, name, val string }{
+		{"verifyCodeHash", ":ph", prev.CodeHash}, {"verifySentAt", ":ps", prev.SentAt},
+	} {
+		if c.val == "" {
+			cond += " AND attribute_not_exists(" + c.attr + ")"
+		} else {
+			cond += " AND " + c.attr + " = " + c.name
+			m[c.name] = c.val
+		}
+	}
+	vals, err := attributevalue.MarshalMap(m)
 	if err != nil {
 		return err
 	}
@@ -255,7 +276,7 @@ func (d *Dynamo) SetVerification(ctx context.Context, userID string, v Verificat
 		Key:       key(userPK(userID), profileSK),
 		UpdateExpression: aws.String("SET verifyCodeHash = :h, verifyExpiresAt = :e, verifyAttempts = :a, " +
 			"verifySentAt = :s, verifySentDay = :d, verifySentCount = :c"),
-		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"),
+		ConditionExpression:       aws.String(cond),
 		ExpressionAttributeValues: vals,
 	})
 	if isConditionFailed(err) {
@@ -316,15 +337,20 @@ func (d *Dynamo) ClaimCleanup(ctx context.Context, userID, at string) error {
 	return err
 }
 
-func (d *Dynamo) VerifyEmail(ctx context.Context, userID, at string) error {
+func (d *Dynamo) VerifyEmail(ctx context.Context, userID, codeHash string, maxAttempts int, at string) error {
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName: &d.Table,
 		Key:       key(userPK(userID), profileSK),
 		UpdateExpression: aws.String("SET emailVerifiedAt = :at REMOVE GSI1PK, GSI1SK, verifyCodeHash, " +
 			"verifyExpiresAt, verifyAttempts, verifySentAt, verifySentDay, verifySentCount"),
 		ConditionExpression: aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt) AND " +
-			"attribute_not_exists(cleanupAt)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
+			"attribute_not_exists(cleanupAt) AND verifyCodeHash = :h AND " +
+			"(attribute_not_exists(verifyAttempts) OR verifyAttempts < :max)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":at":  &types.AttributeValueMemberS{Value: at},
+			":h":   &types.AttributeValueMemberS{Value: codeHash},
+			":max": &types.AttributeValueMemberN{Value: strconv.Itoa(maxAttempts)},
+		},
 	})
 	if isConditionFailed(err) {
 		return d.whyNot(ctx, userID)

@@ -203,3 +203,62 @@ func TestTestAddressesUseTheTestInbox(t *testing.T) {
 		t.Fatalf("emails sent %d", n)
 	}
 }
+
+// interleave runs `between` once, right after the first GetVerification, to stand in for
+// a concurrent request that lands between this request's read and its write.
+type interleave struct {
+	*store.Memory
+	between func()
+}
+
+func (i *interleave) GetVerification(ctx context.Context, userID string) (store.Verification, string, error) {
+	v, at, err := i.Memory.GetVerification(ctx, userID)
+	if f := i.between; f != nil {
+		i.between = nil
+		f()
+	}
+	return v, at, err
+}
+
+// A resend that lands while the old code is being checked revokes that use of it.
+func TestResendRevokesACheckInFlight(t *testing.T) {
+	ctx := context.Background()
+	s, now, old := setup(t, "a@example.com")
+	*now = now.Add(ResendGap)
+	mem := s.Store.(*store.Memory)
+	other := &Service{Store: mem, Mail: s.Mail, Now: s.Now}
+	s.Store = &interleave{Memory: mem, between: func() {
+		if err := other.Resend(ctx, "a@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := s.Check(ctx, "a@example.com", old); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("old code after a concurrent resend: %v", err)
+	}
+	if verified(t, s) {
+		t.Fatal("verified with a replaced code")
+	}
+}
+
+// Two resends that read the same state send one code between them.
+func TestConcurrentResendsSendOnce(t *testing.T) {
+	ctx := context.Background()
+	s, now, _ := setup(t, "a@example.com")
+	*now = now.Add(ResendGap)
+	mem := s.Store.(*store.Memory)
+	other := &Service{Store: mem, Mail: s.Mail, Now: s.Now}
+	s.Store = &interleave{Memory: mem, between: func() {
+		if err := other.Resend(ctx, "a@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := s.Resend(ctx, "a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if out := s.Mail.(*fakeMail).out; len(out) != 1 {
+		t.Fatalf("sent %d codes, want 1", len(out))
+	}
+	if v, _, _ := mem.GetVerification(ctx, user); v.SentCount != 2 {
+		t.Fatalf("sent count %d", v.SentCount)
+	}
+}

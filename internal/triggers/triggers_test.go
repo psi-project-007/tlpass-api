@@ -123,11 +123,11 @@ func TestCleanupDeletesStaleUnverifiedAccounts(t *testing.T) {
 		{"fresh", "fresh@example.test", day(10)},
 		{"done", "done@example.test", day(1)},
 	} {
-		if err := mem.CreateSignup(ctx, s.id, store.EmailHash(s.email), s.created, store.Verification{}); err != nil {
+		if err := mem.CreateSignup(ctx, s.id, store.EmailHash(s.email), s.created, store.Verification{CodeHash: "h"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := mem.VerifyEmail(ctx, "done", day(2)); err != nil {
+	if err := mem.VerifyEmail(ctx, "done", "h", 5, day(2)); err != nil {
 		t.Fatal(err)
 	}
 	h.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
@@ -182,10 +182,10 @@ func TestCleanupSkipsAccountsVerifiedMeanwhile(t *testing.T) {
 	users := &recordUsers{}
 	h.Users = users
 	old := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	if err := mem.CreateSignup(ctx, "late", store.EmailHash("late@example.test"), old, store.Verification{}); err != nil {
+	if err := mem.CreateSignup(ctx, "late", store.EmailHash("late@example.test"), old, store.Verification{CodeHash: "h"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := mem.VerifyEmail(ctx, "late", old); err != nil {
+	if err := mem.VerifyEmail(ctx, "late", "h", 5, old); err != nil {
 		t.Fatal(err)
 	}
 	h.Store = staleIndex{Memory: mem, extra: []store.Unverified{{UserID: "late", EmailHash: store.EmailHash("late@example.test"), CreatedAt: old}}}

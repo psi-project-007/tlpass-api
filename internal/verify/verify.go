@@ -126,8 +126,11 @@ func (s *Service) Resend(ctx context.Context, email string) error {
 	if err != nil || !ok {
 		return err
 	}
-	// The new code replaces the old one, so the old one stops working (AC3).
-	if err := s.Store.SetVerification(ctx, user, next); errors.Is(err, store.ErrVerified) {
+	// The new code replaces the old one, so the old one stops working (AC3). Only the
+	// request whose write still finds prev in place sends; a concurrent one sends nothing,
+	// so the gap and the daily limit hold under parallel resends.
+	if err := s.Store.SetVerification(ctx, user, prev, next); errors.Is(err, store.ErrVerified) ||
+		errors.Is(err, store.ErrConflict) {
 		return nil
 	} else if err != nil {
 		return err
@@ -171,9 +174,10 @@ func (s *Service) Check(ctx context.Context, email, code string) error {
 		}
 		return ErrInvalid
 	}
-	err = s.Store.VerifyEmail(ctx, user, now.Format(timeLayout))
+	// Bound to the code just checked: a resend that replaced it meanwhile revokes this use.
+	err = s.Store.VerifyEmail(ctx, user, v.CodeHash, MaxAttempts, now.Format(timeLayout))
 	if errors.Is(err, store.ErrVerified) || errors.Is(err, store.ErrConflict) {
-		return ErrInvalid // verified already, or being deleted as stale
+		return ErrInvalid // verified already, code replaced, or being deleted as stale
 	}
 	return err
 }

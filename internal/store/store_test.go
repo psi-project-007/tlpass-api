@@ -219,7 +219,7 @@ func TestVerificationContract(t *testing.T) {
 			if err := s.CreateSignup(ctx, "v1", "ve1", "2026-12-01T10:00:00Z", v); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.CreateSignup(ctx, "v2", "ve2", "2026-12-10T10:00:00Z", Verification{}); err != nil {
+			if err := s.CreateSignup(ctx, "v2", "ve2", "2026-12-10T10:00:00Z", Verification{CodeHash: "h2"}); err != nil {
 				t.Fatal(err)
 			}
 			if id, err := s.FindUser(ctx, "ve1"); err != nil || id != "v1" {
@@ -232,9 +232,15 @@ func TestVerificationContract(t *testing.T) {
 			if err != nil || got != v || at != "" {
 				t.Fatalf("get %+v %q %v", got, at, err)
 			}
+			prev := v
 			v.Attempts = 2
-			if err := s.SetVerification(ctx, "v1", v); err != nil {
+			if err := s.SetVerification(ctx, "v1", prev, v); err != nil {
 				t.Fatal(err)
+			}
+			// A resend that read an older code state reserves nothing.
+			stalePrev := Verification{CodeHash: "old-hash", SentAt: "2026-12-17T09:00:00Z"}
+			if err := s.SetVerification(ctx, "v1", stalePrev, Verification{CodeHash: "h9"}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("set over a newer code: %v", err)
 			}
 			if got, _, _ := s.GetVerification(ctx, "v1"); got.Attempts != 2 {
 				t.Fatalf("attempts %d", got.Attempts)
@@ -261,13 +267,20 @@ func TestVerificationContract(t *testing.T) {
 			if p, _ := s.GetProfile(ctx, "v1"); p.EmailVerifiedAt != "" {
 				t.Fatalf("setup verified the email: %q", p.EmailVerifiedAt)
 			}
-			if err := s.VerifyEmail(ctx, "v1", "2026-12-17T11:00:00Z"); err != nil {
+			// Verification is bound to the code checked and its remaining tries.
+			if err := s.VerifyEmail(ctx, "v1", "old-hash", 5, "2026-12-17T10:59:00Z"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("verify with a replaced code: %v", err)
+			}
+			if err := s.VerifyEmail(ctx, "v1", "h1", 3, "2026-12-17T10:59:00Z"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("verify with no tries left: %v", err)
+			}
+			if err := s.VerifyEmail(ctx, "v1", "h1", 5, "2026-12-17T11:00:00Z"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.VerifyEmail(ctx, "v1", "2026-12-17T11:00:01Z"); !errors.Is(err, ErrVerified) {
+			if err := s.VerifyEmail(ctx, "v1", "h1", 5, "2026-12-17T11:00:01Z"); !errors.Is(err, ErrVerified) {
 				t.Fatalf("second verify: %v", err)
 			}
-			if err := s.SetVerification(ctx, "v1", v); !errors.Is(err, ErrVerified) {
+			if err := s.SetVerification(ctx, "v1", v, v); !errors.Is(err, ErrVerified) {
 				t.Fatalf("set after verify: %v", err)
 			}
 			if p, _ := s.GetProfile(ctx, "v1"); p.EmailVerifiedAt != "2026-12-17T11:00:00Z" {
@@ -295,7 +308,7 @@ func TestVerificationContract(t *testing.T) {
 			if err := s.ClaimCleanup(ctx, "v2", "2026-12-17T12:00:01Z"); err != nil {
 				t.Fatalf("second claim: %v", err)
 			}
-			if err := s.VerifyEmail(ctx, "v2", "2026-12-17T12:00:02Z"); !errors.Is(err, ErrConflict) {
+			if err := s.VerifyEmail(ctx, "v2", "h2", 5, "2026-12-17T12:00:02Z"); !errors.Is(err, ErrConflict) {
 				t.Fatalf("verify after claim: %v", err)
 			}
 			if err := s.CreateSession(ctx, "v2", Session{ID: "s1", CreatedAt: "x"}); err != nil {

@@ -42,10 +42,10 @@ func newVerifiedHandler(t *testing.T) *Handler {
 	ctx := context.Background()
 	for _, u := range []string{userA, userB} {
 		hash := store.EmailHash(u + "@example.test")
-		if err := h.Store.CreateSignup(ctx, u, hash, "2026-12-09T09:00:00Z", store.Verification{}); err != nil {
+		if err := h.Store.CreateSignup(ctx, u, hash, "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.Store.VerifyEmail(ctx, u, "2026-12-09T09:30:00Z"); err != nil {
+		if err := h.Store.VerifyEmail(ctx, u, "h", 5, "2026-12-09T09:30:00Z"); err != nil {
 			t.Fatal(err)
 		}
 		if err := h.Store.CreateProfile(ctx, u, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
@@ -598,7 +598,7 @@ func TestItemWritesNeedVerifiedEmail(t *testing.T) {
 	path := map[string]string{"id": itemID1}
 
 	// No profile yet: the Cognito sign-up record only.
-	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash("demo@example.test"), "2026-12-09T09:00:00Z", store.Verification{}); err != nil {
+	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash("demo@example.test"), "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
 		t.Fatal(err)
 	}
 	s, body := call(t, h, "POST /items", create, nil, userClaims)
