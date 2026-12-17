@@ -89,7 +89,8 @@ type Store interface {
 	// It also stores the first email code (TLP-002).
 	CreateSignup(ctx context.Context, userID, emailHash, createdAt string, v Verification) error
 	// CreateProfile sets up the vault on the profile and copies the KDF settings to the
-	// prelogin record (TLP-037); ErrExists if the vault is already set up. It never sets
+	// prelogin record (TLP-037); ErrExists if the vault is already set up, ErrNotFound when
+	// there is no sign-up record or the cleanup has claimed it (TPASS-128). It never sets
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error

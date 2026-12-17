@@ -281,3 +281,19 @@ func TestConcurrentResendsSendOnce(t *testing.T) {
 		t.Fatalf("sent count %d", v.SentCount)
 	}
 }
+
+// failingRead fails the verification read the way a throttled DynamoDB call does.
+type failingRead struct{ *store.Memory }
+
+func (failingRead) GetVerification(context.Context, string) (store.Verification, string, error) {
+	return store.Verification{}, "", errors.New("throttled")
+}
+
+// A failed read is a server error, never a wrong code.
+func TestCheckPassesOnAFailedRead(t *testing.T) {
+	s, _, code := setup(t, "a@example.com")
+	s.Store = failingRead{s.Store.(*store.Memory)}
+	if err := s.Check(context.Background(), "a@example.com", code); err == nil || errors.Is(err, ErrInvalid) {
+		t.Fatalf("got %v, want the read error", err)
+	}
+}

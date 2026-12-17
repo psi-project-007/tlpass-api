@@ -352,6 +352,13 @@ func TestVerificationContract(t *testing.T) {
 			if err := s.PutTestCode(ctx, "ve3", "654321", inboxExpiry); err != nil {
 				t.Fatal(err)
 			}
+			// The claimed account cannot set up a vault, and does not take the email back.
+			if err := s.CreateProfile(ctx, "v3", "ve3", Profile{KDF: DefaultKDF, Slots: Slots{Master: "m"}, CreatedAt: "x"}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("setup after claim: %v", err)
+			}
+			if _, err := s.GetProfile(ctx, "v3"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("profile after a refused setup: %v", err)
+			}
 			if err := s.DeleteAccount(ctx, "v3", "ve3"); err != nil {
 				t.Fatal(err)
 			}

@@ -86,6 +86,10 @@ func (h *Handler) createProfile(ctx context.Context, req request, user string) r
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "profile_exists")
 	}
+	if errors.Is(err, store.ErrNotFound) {
+		// No live sign-up: the account was never created here, or the cleanup removed it.
+		return errorResponse(http.StatusNotFound, "signup_not_found")
+	}
 	if err != nil {
 		return internal(err)
 	}

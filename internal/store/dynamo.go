@@ -157,19 +157,32 @@ func (d *Dynamo) CreateProfile(ctx context.Context, userID, emailHash string, p 
 				Key:       key(userPK(userID), profileSK),
 				UpdateExpression: aws.String("SET kdf = :kdf, slots = :slots, recoveryVerifier = :verifier, " +
 					"settings = :settings, createdAt = if_not_exists(createdAt, :created)"),
-				ConditionExpression:       aws.String("attribute_not_exists(slots)"),
+				// Only on a live sign-up record: never recreate an account the cleanup claimed
+				// or deleted (TPASS-128).
+				ConditionExpression: aws.String("attribute_exists(PK) AND attribute_not_exists(slots) AND " +
+					"attribute_not_exists(cleanupAt)"),
 				ExpressionAttributeValues: profileVals,
 			}},
 			{Update: &types.Update{
-				TableName:                 &d.Table,
-				Key:                       key(emailPK(emailHash), preloginSK),
-				UpdateExpression:          aws.String("SET kdf = :kdf, userId = :user"),
+				TableName:        &d.Table,
+				Key:              key(emailPK(emailHash), preloginSK),
+				UpdateExpression: aws.String("SET kdf = :kdf"),
+				// The email's lookup must still be this account's, not a newer sign-up's.
+				ConditionExpression:       aws.String("userId = :user"),
 				ExpressionAttributeValues: map[string]types.AttributeValue{":kdf": vals[":kdf"], ":user": vals[":user"]},
 			}},
 		},
 	})
 	if isConditionFailed(err) {
-		return ErrExists
+		var r struct {
+			Slots map[string]any `dynamodbav:"slots"`
+		}
+		if gerr := d.get(ctx, userPK(userID), profileSK, &r); gerr == nil && r.Slots != nil {
+			return ErrExists
+		} else if gerr != nil && !errors.Is(gerr, ErrNotFound) {
+			return gerr
+		}
+		return ErrNotFound
 	}
 	return err
 }

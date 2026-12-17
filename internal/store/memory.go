@@ -79,6 +79,11 @@ func (m *Memory) CreateProfile(_ context.Context, userID, emailHash string, p Pr
 	if _, ok := m.profiles[userID]; ok {
 		return ErrExists
 	}
+	// Only on a live sign-up record that still owns the email (TPASS-128).
+	r, ok := m.verify[userID]
+	if !ok || r.cleanupAt != "" || r.emailHash != emailHash {
+		return ErrNotFound
+	}
 	delete(m.signups, userID)
 	p.EmailVerifiedAt = m.verify[userID].verifiedAt
 	m.profiles[userID] = p

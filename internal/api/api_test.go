@@ -209,8 +209,38 @@ func TestProtectedRouteNeedsUser(t *testing.T) {
 	}
 }
 
+// signedUpA writes userA's sign-up record, as the pre-signup trigger does, so vault setup
+// has a live sign-up to complete (TPASS-128).
+func signedUpA(t *testing.T, h *Handler) {
+	t.Helper()
+	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash(userClaims["email"]), "2026-12-09T09:00:00Z",
+		store.Verification{CodeHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Vault setup needs a live sign-up: none, or one the cleanup has claimed, gets 404 and
+// leaves nothing behind (TPASS-128).
+func TestProfileSetupNeedsALiveSignup(t *testing.T) {
+	h := newHandler()
+	if s, b := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusNotFound || b["error"] != "signup_not_found" {
+		t.Fatalf("no sign-up: %d %v", s, b)
+	}
+	signedUpA(t, h)
+	if err := h.Store.ClaimCleanup(context.Background(), userA, "2026-12-24T03:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusNotFound {
+		t.Fatalf("claimed: %d", s)
+	}
+	if _, err := h.Store.GetProfile(context.Background(), userA); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("profile after a refused setup: %v", err)
+	}
+}
+
 func TestProfileLifecycle(t *testing.T) {
 	h := newHandler()
+	signedUpA(t, h)
 	if s, _ := call(t, h, "GET /profile", "", nil, userClaims); s != http.StatusNotFound {
 		t.Fatalf("before create: %d", s)
 	}
@@ -492,6 +522,7 @@ func TestListItemsPages(t *testing.T) {
 // TPASS-166: PUT /profile/settings takes only the offered periods and a boolean.
 func TestProfileSettings(t *testing.T) {
 	h := newHandler()
+	signedUpA(t, h)
 	if s, _ := call(t, h, "PUT /profile/settings", `{"autoLockMinutes":15,"lockOnSleep":false}`, nil, userClaims); s != http.StatusNotFound {
 		t.Fatalf("before setup: %d", s)
 	}

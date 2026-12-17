@@ -170,12 +170,12 @@ func (s *Service) Check(ctx context.Context, email, code string) error {
 		return err
 	}
 	v, verifiedAt, err := s.Store.GetVerification(ctx, user)
-	if errors.Is(err, store.ErrNotFound) || verifiedAt != "" || v.CodeHash == "" {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err // a failed read is a server error, not a wrong code
+	}
+	if err != nil || verifiedAt != "" || v.CodeHash == "" {
 		subtle.ConstantTimeCompare([]byte(given), []byte(dummy))
 		return ErrInvalid
-	}
-	if err != nil {
-		return err
 	}
 	now := s.Now().UTC()
 	expires, perr := time.Parse(timeLayout, v.ExpiresAt)
