@@ -330,6 +330,29 @@ func TestVerificationContract(t *testing.T) {
 			if err := s.CreateSignup(ctx, "v2b", "ve2", "2026-12-17T10:00:00Z", Verification{}); err != nil {
 				t.Fatalf("sign up again: %v", err)
 			}
+			// An email that signs up again before the cleanup finishes keeps the new account's
+			// prelogin and test-inbox records.
+			if err := s.CreateSignup(ctx, "v3", "ve3", "2026-12-01T10:00:00Z", Verification{CodeHash: "h3"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ClaimCleanup(ctx, "v3", "2026-12-17T12:00:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSignup(ctx, "v3b", "ve3", "2026-12-17T12:00:01Z", Verification{CodeHash: "h3b"}); err != nil {
+				t.Fatalf("replacement sign-up: %v", err)
+			}
+			if err := s.PutTestCode(ctx, "ve3", "654321", "2026-12-17T12:00:01Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteAccount(ctx, "v3", "ve3"); err != nil {
+				t.Fatal(err)
+			}
+			if id, err := s.FindUser(ctx, "ve3"); err != nil || id != "v3b" {
+				t.Fatalf("replacement lost its prelogin: %q %v", id, err)
+			}
+			if c, err := s.GetTestCode(ctx, "ve3"); err != nil || c != "654321" {
+				t.Fatalf("replacement lost its test code: %q %v", c, err)
+			}
 		})
 	}
 }
@@ -344,6 +367,14 @@ type failingDB struct {
 
 func (f *failingDB) Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
 	return &dynamodb.QueryOutput{Items: f.keys}, nil
+}
+
+func (f *failingDB) TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if len(f.deleted) >= f.okCalls {
+		return nil, errors.New("throttled")
+	}
+	f.deleted = append(f.deleted, "email records")
+	return &dynamodb.TransactWriteItemsOutput{}, nil
 }
 
 func (f *failingDB) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
@@ -370,7 +401,7 @@ func TestDeleteAccountDeletesTheProfileLast(t *testing.T) {
 	if err := (&Dynamo{DB: db, Table: "t"}).DeleteAccount(ctx, "u", "e"); err != nil {
 		t.Fatal(err)
 	}
-	if db.deleted[len(db.deleted)-1] != profileSK || len(db.deleted) != 4 {
+	if db.deleted[len(db.deleted)-1] != profileSK || len(db.deleted) != 3 {
 		t.Fatalf("order %v", db.deleted)
 	}
 }

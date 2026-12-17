@@ -188,8 +188,18 @@ func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) erro
 	delete(m.signups, userID)
 	delete(m.profiles, userID)
 	delete(m.items, userID)
-	delete(m.prelogins, emailHash)
-	delete(m.testCodes, emailHash)
+	// The email's records go only while no other account owns the email: a replacement
+	// sign-up keeps its own.
+	owned := true
+	for _, r := range m.verify {
+		if r.emailHash == emailHash {
+			owned = false
+		}
+	}
+	if owned {
+		delete(m.prelogins, emailHash)
+		delete(m.testCodes, emailHash)
+	}
 	for k := range m.sessions {
 		if strings.HasPrefix(k, userID+"/") {
 			delete(m.sessions, k)
@@ -416,7 +426,9 @@ func (d *Dynamo) DeleteAccount(ctx context.Context, userID, emailHash string) er
 		in.ExclusiveStartKey = res.LastEvaluatedKey
 	}
 	if emailHash != "" {
-		keys = append(keys, key(emailPK(emailHash), preloginSK), key(emailPK(emailHash), testInboxSK))
+		if err := d.deleteEmailRecords(ctx, userID, emailHash); err != nil {
+			return err
+		}
 	}
 	// The profile goes last: it holds the UNVERIFIED index entry, so a run that fails part
 	// way finds the account again the next day and finishes the job.
@@ -427,6 +439,27 @@ func (d *Dynamo) DeleteAccount(ctx context.Context, userID, emailHash string) er
 		}
 	}
 	return nil
+}
+
+// deleteEmailRecords removes an email's prelogin and test-inbox records together, but only
+// while the prelogin still points at userID (or is already gone, after a partial run). If
+// the email has signed up again meanwhile, its records belong to the new account and stay.
+func (d *Dynamo) deleteEmailRecords(ctx context.Context, userID, emailHash string) error {
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Delete: &types.Delete{
+				TableName:                 &d.Table,
+				Key:                       key(emailPK(emailHash), preloginSK),
+				ConditionExpression:       aws.String("attribute_not_exists(PK) OR userId = :u"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{":u": &types.AttributeValueMemberS{Value: userID}},
+			}},
+			{Delete: &types.Delete{TableName: &d.Table, Key: key(emailPK(emailHash), testInboxSK)}},
+		},
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
 }
 
 func isProfileKey(k map[string]types.AttributeValue) bool {
