@@ -70,6 +70,43 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	// POST /local/expire-code backdates the pending code of an email so it has expired, the
+	// local stand-in for backdating the dev table (TPASS-129 AC2).
+	http.HandleFunc("/local/expire-code", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", *origin)
+		w.Header().Set("Access-Control-Allow-Headers", "content-type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var body struct {
+			Email string `json:"email"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		ctx := r.Context()
+		user, err := h.Store.FindUser(ctx, store.EmailHash(body.Email))
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		v, _, err := h.Store.GetVerification(ctx, user)
+		if err != nil || v.CodeHash == "" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		next := v
+		next.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+		if err := h.Store.SetVerification(ctx, user, v, next); err != nil {
+			http.Error(w, "conflict", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", *origin)
 		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-local-user")

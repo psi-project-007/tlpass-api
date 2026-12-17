@@ -20,16 +20,22 @@ type verifyBody struct {
 
 func validEmail(e string) bool { return e != "" && len(e) <= 254 }
 
-// verifyEmail checks a code and marks the email verified (TLP-002, TPASS-127). A wrong,
-// expired or used-up code and an unknown email all get the same 400 invalid_code.
+// verifyEmail checks a code and marks the email verified (TLP-002, TPASS-127). An expired
+// code gets 410 code_expired and a code with 5 wrong tries 429 code_locked, both until a
+// resend. A wrong code and an unknown or verified email get the same 400 invalid_code.
 func (h *Handler) verifyEmail(ctx context.Context, req request) response {
 	var body verifyBody
 	if !decode(req, &body) || !validEmail(body.Email) || !codeFormat.MatchString(body.Code) {
 		return errorResponse(http.StatusBadRequest, "invalid_request")
 	}
 	err := h.verifier().Check(ctx, body.Email, body.Code)
-	if errors.Is(err, verify.ErrInvalid) {
+	switch {
+	case errors.Is(err, verify.ErrInvalid):
 		return errorResponse(http.StatusBadRequest, "invalid_code")
+	case errors.Is(err, verify.ErrExpired):
+		return errorResponse(http.StatusGone, "code_expired")
+	case errors.Is(err, verify.ErrLocked):
+		return errorResponse(http.StatusTooManyRequests, "code_locked")
 	}
 	if err != nil {
 		return internal(err)

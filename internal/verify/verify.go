@@ -34,9 +34,17 @@ type Sender interface {
 	Send(ctx context.Context, to, subject, text string) error
 }
 
-// ErrInvalid is the one answer for a wrong, expired, used-up or unknown code, so the
-// endpoint never shows whether an email has an account.
-var ErrInvalid = errors.New("invalid or expired code")
+// ErrInvalid is the answer for a wrong code, and for an unknown, verified or code-less
+// email, so those cannot be told apart (TPASS-127).
+var ErrInvalid = errors.New("invalid code")
+
+// ErrExpired and ErrLocked tell the person to ask for a new code: the stored code is past
+// its 24 hours, or has had MaxAttempts wrong tries (TPASS-127 AC2, AC3). Only an email
+// with a pending code can get them.
+var (
+	ErrExpired = errors.New("code expired")
+	ErrLocked  = errors.New("code locked")
+)
 
 // Service issues and checks codes against the store.
 type Service struct {
@@ -142,7 +150,8 @@ func (s *Service) Resend(ctx context.Context, email string) error {
 // long as a wrong code.
 var dummy = Hash("no code")
 
-// Check verifies the email when code matches the stored one. Every failure is ErrInvalid.
+// Check verifies the email when code matches the stored one. It fails with ErrLocked or
+// ErrExpired when the stored code can no longer be used, and ErrInvalid otherwise.
 func (s *Service) Check(ctx context.Context, email, code string) error {
 	given := Hash(code)
 	user, err := s.Store.FindUser(ctx, store.EmailHash(email))
@@ -165,8 +174,10 @@ func (s *Service) Check(ctx context.Context, email, code string) error {
 	expires, perr := time.Parse(timeLayout, v.ExpiresAt)
 	match := subtle.ConstantTimeCompare([]byte(given), []byte(v.CodeHash)) == 1
 	switch {
-	case v.Attempts >= MaxAttempts, perr != nil, !now.Before(expires):
-		return ErrInvalid
+	case v.Attempts >= MaxAttempts:
+		return ErrLocked
+	case perr != nil, !now.Before(expires):
+		return ErrExpired
 	case !match:
 		// Counted against this code only: a resend that landed meanwhile stays as it is.
 		if err := s.Store.FailAttempt(ctx, user, v.CodeHash); err != nil && !errors.Is(err, store.ErrConflict) {

@@ -86,7 +86,7 @@ func TestCorrectCodeVerifiesWithin24Hours(t *testing.T) {
 
 	s, now, code = setup(t, "b@example.com")
 	*now = now.Add(CodeTTL)
-	if err := s.Check(ctx, "b@example.com", code); !errors.Is(err, ErrInvalid) || verified(t, s) {
+	if err := s.Check(ctx, "b@example.com", code); !errors.Is(err, ErrExpired) || verified(t, s) {
 		t.Fatalf("expired code: %v", err)
 	}
 }
@@ -116,7 +116,7 @@ func TestResendReplacesTheCode(t *testing.T) {
 	}
 }
 
-// AC6: after 5 wrong codes, even the right code is refused until a new one is sent.
+// After 5 wrong codes, even the right code is locked out until a new one is sent (TPASS-127 AC3).
 func TestFiveWrongCodesInvalidateTheCode(t *testing.T) {
 	ctx := context.Background()
 	s, now, code := setup(t, "a@example.com")
@@ -125,7 +125,7 @@ func TestFiveWrongCodesInvalidateTheCode(t *testing.T) {
 			t.Fatalf("wrong %d: %v", i, err)
 		}
 	}
-	if err := s.Check(ctx, "a@example.com", code); !errors.Is(err, ErrInvalid) || verified(t, s) {
+	if err := s.Check(ctx, "a@example.com", code); !errors.Is(err, ErrLocked) || verified(t, s) {
 		t.Fatalf("6th try with the right code: %v", err)
 	}
 	*now = now.Add(ResendGap)
@@ -135,6 +135,10 @@ func TestFiveWrongCodesInvalidateTheCode(t *testing.T) {
 	v, _, _ := s.Store.GetVerification(ctx, user)
 	if v.Attempts != 0 {
 		t.Fatalf("attempts after resend: %d", v.Attempts)
+	}
+	newCode := s.Mail.(*fakeMail).out[0].text[len("Your TLPass verification code is "):][:6]
+	if err := s.Check(ctx, "a@example.com", newCode); err != nil {
+		t.Fatalf("new code after a lock: %v", err)
 	}
 }
 

@@ -118,6 +118,36 @@ func TestVerifyEmailAnswersAlike(t *testing.T) {
 	}
 }
 
+// An expired code answers 410 code_expired and a locked one 429 code_locked (TPASS-127).
+func TestVerifyEmailExpiredAndLocked(t *testing.T) {
+	h := newHandler()
+	h.TestInbox = true
+	signUp(t, h, userA, signupEmail)
+	code := inbox(t, h, signupEmail)
+	other := "000000"
+	if code == other {
+		other = "000001"
+	}
+	body := func(c string) string { return `{"email":"` + signupEmail + `","code":"` + c + `"}` }
+	for i := 0; i < 5; i++ {
+		if s, b := call(t, h, "POST /verify-email", body(other), nil, nil); s != http.StatusBadRequest {
+			t.Fatalf("wrong %d: %d %v", i, s, b)
+		}
+	}
+	if s, b := call(t, h, "POST /verify-email", body(code), nil, nil); s != http.StatusTooManyRequests || b["error"] != "code_locked" {
+		t.Fatalf("locked: %d %v", s, b)
+	}
+
+	h = newHandler()
+	h.TestInbox = true
+	signUp(t, h, userA, signupEmail)
+	code = inbox(t, h, signupEmail)
+	h.Now = func() time.Time { return fixedNow.Add(24 * time.Hour) }
+	if s, b := call(t, h, "POST /verify-email", body(code), nil, nil); s != http.StatusGone || b["error"] != "code_expired" {
+		t.Fatalf("expired: %d %v", s, b)
+	}
+}
+
 func TestResendAnswers202ForAnyEmail(t *testing.T) {
 	h := newHandler()
 	h.TestInbox = true
