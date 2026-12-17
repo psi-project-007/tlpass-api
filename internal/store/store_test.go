@@ -239,6 +239,16 @@ func TestVerificationContract(t *testing.T) {
 			if got, _, _ := s.GetVerification(ctx, "v1"); got.Attempts != 2 {
 				t.Fatalf("attempts %d", got.Attempts)
 			}
+			// A wrong try counts only against the code it was made for.
+			if err := s.FailAttempt(ctx, "v1", "old-hash"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("attempt on a replaced code: %v", err)
+			}
+			if err := s.FailAttempt(ctx, "v1", "h1"); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, _ := s.GetVerification(ctx, "v1"); got.Attempts != 3 || got.CodeHash != "h1" {
+				t.Fatalf("after a wrong try %+v", got)
+			}
 			stale, err := s.ListUnverified(ctx, "2026-12-05T00:00:00Z")
 			if err != nil || len(stale) != 1 || stale[0].UserID != "v1" || stale[0].EmailHash != "ve1" {
 				t.Fatalf("stale %+v %v", stale, err)
@@ -275,6 +285,19 @@ func TestVerificationContract(t *testing.T) {
 			if c, err := s.GetTestCode(ctx, "ve2"); err != nil || c != "123456" {
 				t.Fatalf("test code %q %v", c, err)
 			}
+			// The cleanup's claim wins over a later verification, and loses to an earlier one.
+			if err := s.ClaimCleanup(ctx, "v1", "2026-12-17T12:00:00Z"); !errors.Is(err, ErrVerified) {
+				t.Fatalf("claim on a verified account: %v", err)
+			}
+			if err := s.ClaimCleanup(ctx, "v2", "2026-12-17T12:00:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ClaimCleanup(ctx, "v2", "2026-12-17T12:00:01Z"); err != nil {
+				t.Fatalf("second claim: %v", err)
+			}
+			if err := s.VerifyEmail(ctx, "v2", "2026-12-17T12:00:02Z"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("verify after claim: %v", err)
+			}
 			if err := s.CreateSession(ctx, "v2", Session{ID: "s1", CreatedAt: "x"}); err != nil {
 				t.Fatal(err)
 			}
@@ -295,5 +318,46 @@ func TestVerificationContract(t *testing.T) {
 				t.Fatalf("sign up again: %v", err)
 			}
 		})
+	}
+}
+
+// failingDB answers Query with fixed keys and fails the DeleteItem calls after the first n.
+type failingDB struct {
+	DynamoAPI
+	keys    []map[string]types.AttributeValue
+	deleted []string
+	okCalls int
+}
+
+func (f *failingDB) Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	return &dynamodb.QueryOutput{Items: f.keys}, nil
+}
+
+func (f *failingDB) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if len(f.deleted) >= f.okCalls {
+		return nil, errors.New("throttled")
+	}
+	f.deleted = append(f.deleted, in.Key["SK"].(*types.AttributeValueMemberS).Value)
+	return &dynamodb.DeleteItemOutput{}, nil
+}
+
+// The profile, which keeps the account in the UNVERIFIED index, is deleted last, so a
+// cleanup that fails part way finds the account again on the next run.
+func TestDeleteAccountDeletesTheProfileLast(t *testing.T) {
+	ctx := context.Background()
+	keys := []map[string]types.AttributeValue{key(userPK("u"), profileSK), key(userPK("u"), sessionPrefix+"s1")}
+	db := &failingDB{keys: keys, okCalls: 1}
+	if err := (&Dynamo{DB: db, Table: "t"}).DeleteAccount(ctx, "u", "e"); err == nil {
+		t.Fatal("expected the failure")
+	}
+	if len(db.deleted) != 1 || db.deleted[0] == profileSK {
+		t.Fatalf("deleted %v", db.deleted)
+	}
+	db = &failingDB{keys: keys, okCalls: 10}
+	if err := (&Dynamo{DB: db, Table: "t"}).DeleteAccount(ctx, "u", "e"); err != nil {
+		t.Fatal(err)
+	}
+	if db.deleted[len(db.deleted)-1] != profileSK || len(db.deleted) != 4 {
+		t.Fatalf("order %v", db.deleted)
 	}
 }

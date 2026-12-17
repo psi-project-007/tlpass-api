@@ -165,15 +165,15 @@ func (s *Service) Check(ctx context.Context, email, code string) error {
 	case v.Attempts >= MaxAttempts, perr != nil, !now.Before(expires):
 		return ErrInvalid
 	case !match:
-		v.Attempts++
-		if err := s.Store.SetVerification(ctx, user, v); err != nil && !errors.Is(err, store.ErrVerified) {
+		// Counted against this code only: a resend that landed meanwhile stays as it is.
+		if err := s.Store.FailAttempt(ctx, user, v.CodeHash); err != nil && !errors.Is(err, store.ErrConflict) {
 			return err
 		}
 		return ErrInvalid
 	}
 	err = s.Store.VerifyEmail(ctx, user, now.Format(timeLayout))
-	if errors.Is(err, store.ErrVerified) {
-		return ErrInvalid
+	if errors.Is(err, store.ErrVerified) || errors.Is(err, store.ErrConflict) {
+		return ErrInvalid // verified already, or being deleted as stale
 	}
 	return err
 }

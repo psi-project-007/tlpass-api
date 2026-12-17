@@ -113,7 +113,16 @@ func (h *Handler) Cleanup(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	deleted := 0
+	now := h.Now().UTC().Format(time.RFC3339)
 	for _, u := range stale {
+		// Claim first: an account verified since the (eventually consistent) index read is
+		// skipped, and once claimed it can no longer be verified, so nothing live is deleted.
+		if err := h.Store.ClaimCleanup(ctx, u.UserID, now); err != nil {
+			if !errors.Is(err, store.ErrVerified) && !errors.Is(err, store.ErrNotFound) {
+				slog.Error("cleanup: claim failed", "err", err)
+			}
+			continue
+		}
 		if err := h.Users.DeleteUser(ctx, u.UserID); err != nil {
 			slog.Error("cleanup: cognito user not deleted", "err", err)
 			continue

@@ -43,9 +43,16 @@ type VerifyStore interface {
 	// SetVerification replaces the code state; ErrVerified once the email is verified,
 	// ErrNotFound without a sign-up record.
 	SetVerification(ctx context.Context, userID string, v Verification) error
+	// FailAttempt adds one wrong try to the code whose hash is codeHash. It changes nothing
+	// when that code has been replaced or the email verified meanwhile (ErrConflict).
+	FailAttempt(ctx context.Context, userID, codeHash string) error
 	// VerifyEmail sets emailVerifiedAt, drops the code and takes the record out of the
-	// UNVERIFIED index; ErrVerified if it was already verified.
+	// UNVERIFIED index; ErrVerified if it was already verified, ErrConflict once the cleanup
+	// has claimed the account.
 	VerifyEmail(ctx context.Context, userID, at string) error
+	// ClaimCleanup marks a still unverified account as being deleted, so verification can no
+	// longer succeed for it; ErrVerified if it was verified first. Repeating a claim is fine.
+	ClaimCleanup(ctx context.Context, userID, at string) error
 	// ListUnverified returns sign-ups created before `before` that are still unverified.
 	ListUnverified(ctx context.Context, before string) ([]Unverified, error)
 	// DeleteAccount removes every record of a user and the prelogin record of the email.
@@ -61,6 +68,7 @@ type VerifyStore interface {
 type memVerify struct {
 	v          Verification
 	verifiedAt string
+	cleanupAt  string
 	createdAt  string
 	emailHash  string
 }
@@ -101,6 +109,35 @@ func (m *Memory) SetVerification(_ context.Context, userID string, v Verificatio
 	return nil
 }
 
+func (m *Memory) FailAttempt(_ context.Context, userID, codeHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.verify[userID]
+	if !ok || r.verifiedAt != "" || r.v.CodeHash != codeHash {
+		return ErrConflict
+	}
+	r.v.Attempts++
+	m.verify[userID] = r
+	return nil
+}
+
+func (m *Memory) ClaimCleanup(_ context.Context, userID, at string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.verify[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.verifiedAt != "" {
+		return ErrVerified
+	}
+	if r.cleanupAt == "" {
+		r.cleanupAt = at
+	}
+	m.verify[userID] = r
+	return nil
+}
+
 func (m *Memory) VerifyEmail(_ context.Context, userID, at string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -110,6 +147,9 @@ func (m *Memory) VerifyEmail(_ context.Context, userID, at string) error {
 	}
 	if r.verifiedAt != "" {
 		return ErrVerified
+	}
+	if r.cleanupAt != "" {
+		return ErrConflict
 	}
 	r.verifiedAt, r.v = at, Verification{}
 	m.verify[userID] = r
@@ -179,6 +219,7 @@ type signupRecord struct {
 	EmailHash       string `dynamodbav:"emailHash"`
 	CreatedAt       string `dynamodbav:"createdAt"`
 	EmailVerifiedAt string `dynamodbav:"emailVerifiedAt,omitempty"`
+	CleanupAt       string `dynamodbav:"cleanupAt,omitempty"`
 }
 
 func (d *Dynamo) FindUser(ctx context.Context, emailHash string) (string, error) {
@@ -235,13 +276,54 @@ func (d *Dynamo) whyNot(ctx context.Context, userID string) error {
 	return ErrConflict
 }
 
+// FailAttempt adds one to verifyAttempts only while the stored code is still the one that
+// was checked, so a concurrent resend is never undone.
+func (d *Dynamo) FailAttempt(ctx context.Context, userID, codeHash string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("ADD verifyAttempts :one"),
+		ConditionExpression: aws.String("verifyCodeHash = :h AND attribute_not_exists(emailVerifiedAt)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":one": &types.AttributeValueMemberN{Value: "1"},
+			":h":   &types.AttributeValueMemberS{Value: codeHash},
+		},
+	})
+	if isConditionFailed(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (d *Dynamo) ClaimCleanup(ctx context.Context, userID, at string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET cleanupAt = if_not_exists(cleanupAt, :at)"),
+		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
+	})
+	if isConditionFailed(err) {
+		_, verifiedAt, gerr := d.GetVerification(ctx, userID)
+		if gerr != nil {
+			return gerr
+		}
+		if verifiedAt != "" {
+			return ErrVerified
+		}
+		return ErrNotFound
+	}
+	return err
+}
+
 func (d *Dynamo) VerifyEmail(ctx context.Context, userID, at string) error {
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName: &d.Table,
 		Key:       key(userPK(userID), profileSK),
 		UpdateExpression: aws.String("SET emailVerifiedAt = :at REMOVE GSI1PK, GSI1SK, verifyCodeHash, " +
 			"verifyExpiresAt, verifyAttempts, verifySentAt, verifySentDay, verifySentCount"),
-		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"),
+		ConditionExpression: aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt) AND " +
+			"attribute_not_exists(cleanupAt)"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
 	})
 	if isConditionFailed(err) {
@@ -310,12 +392,20 @@ func (d *Dynamo) DeleteAccount(ctx context.Context, userID, emailHash string) er
 	if emailHash != "" {
 		keys = append(keys, key(emailPK(emailHash), preloginSK), key(emailPK(emailHash), testInboxSK))
 	}
+	// The profile goes last: it holds the UNVERIFIED index entry, so a run that fails part
+	// way finds the account again the next day and finishes the job.
+	sort.SliceStable(keys, func(i, j int) bool { return !isProfileKey(keys[i]) && isProfileKey(keys[j]) })
 	for _, k := range keys {
 		if _, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.Table, Key: k}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func isProfileKey(k map[string]types.AttributeValue) bool {
+	sk, ok := k["SK"].(*types.AttributeValueMemberS)
+	return ok && sk.Value == profileSK
 }
 
 func (d *Dynamo) PutTestCode(ctx context.Context, emailHash, code, at string) error {

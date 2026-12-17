@@ -162,3 +162,38 @@ func TestCleanupNeedsTheUserPool(t *testing.T) {
 		t.Fatal("cleanup ran without a user pool")
 	}
 }
+
+// staleIndex returns accounts from a stale GSI1 read, including ones verified since.
+type staleIndex struct {
+	*store.Memory
+	extra []store.Unverified
+}
+
+func (s staleIndex) ListUnverified(ctx context.Context, before string) ([]store.Unverified, error) {
+	out, err := s.Memory.ListUnverified(ctx, before)
+	return append(out, s.extra...), err
+}
+
+// An account verified after the index read is never deleted, and one claimed by the
+// cleanup can no longer be verified.
+func TestCleanupSkipsAccountsVerifiedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	h, mem := handler()
+	users := &recordUsers{}
+	h.Users = users
+	old := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if err := mem.CreateSignup(ctx, "late", store.EmailHash("late@example.test"), old, store.Verification{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.VerifyEmail(ctx, "late", old); err != nil {
+		t.Fatal(err)
+	}
+	h.Store = staleIndex{Memory: mem, extra: []store.Unverified{{UserID: "late", EmailHash: store.EmailHash("late@example.test"), CreatedAt: old}}}
+	h.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	if n, err := h.Cleanup(ctx); err != nil || n != 0 || len(users.deleted) != 0 {
+		t.Fatalf("deleted %d %v %v", n, users.deleted, err)
+	}
+	if _, _, err := mem.GetVerification(ctx, "late"); err != nil {
+		t.Fatal("verified account deleted")
+	}
+}
