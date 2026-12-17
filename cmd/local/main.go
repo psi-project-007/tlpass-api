@@ -39,7 +39,7 @@ func main() {
 
 	// The test inbox is on, so the portal's offline e2e tests read the email codes.
 	h := &api.Handler{Store: store.NewMemory(), Now: time.Now, TestInbox: true}
-	signups := &triggers.Handler{Store: h.Store, Now: time.Now}
+	signups := &triggers.Handler{Store: h.Store, Now: time.Now, TestInbox: true}
 
 	// POST /local/signup stands in for Cognito's sign-up: it runs the real pre-signup
 	// trigger for the user id the X-Local-User email maps to, which writes the unverified

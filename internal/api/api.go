@@ -42,7 +42,7 @@ func (h *Handler) verifier() *verify.Service {
 	if m == nil {
 		m = mail.Discard{}
 	}
-	return &verify.Service{Store: h.Store, Mail: m, Now: h.Now}
+	return &verify.Service{Store: h.Store, Mail: m, Now: h.Now, TestInbox: h.TestInbox}
 }
 
 // public routes need no Cognito token (TLP-002 runs before the first login).

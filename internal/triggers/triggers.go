@@ -24,6 +24,8 @@ type Handler struct {
 	Mail verify.Sender
 	// Users deletes Cognito users for the daily cleanup of unverified accounts.
 	Users UserDeleter
+	// TestInbox keeps .test codes in the test inbox (dev and local only); elsewhere they are dropped.
+	TestInbox bool
 }
 
 // UserDeleter removes a Cognito user by user name (the sub).
@@ -36,7 +38,7 @@ func (h *Handler) verifier() *verify.Service {
 	if m == nil {
 		m = mail.Discard{}
 	}
-	return &verify.Service{Store: h.Store, Mail: m, Now: h.Now}
+	return &verify.Service{Store: h.Store, Mail: m, Now: h.Now, TestInbox: h.TestInbox}
 }
 
 // Handle answers every trigger with the event it received, changed only where the trigger needs it.

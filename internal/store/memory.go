@@ -15,7 +15,7 @@ type Memory struct {
 	items     map[string]map[string]Item
 	sessions  map[string]Session // user id + "/" + session id
 	verify    map[string]memVerify
-	testCodes map[string]string
+	testCodes map[string]testCode
 }
 
 // NewMemory returns an empty in-memory store.
@@ -27,7 +27,7 @@ func NewMemory() *Memory {
 		items:     map[string]map[string]Item{},
 		sessions:  map[string]Session{},
 		verify:    map[string]memVerify{},
-		testCodes: map[string]string{},
+		testCodes: map[string]testCode{},
 	}
 }
 

@@ -98,14 +98,15 @@ func TestPreSignUpSendsACode(t *testing.T) {
 	if len(m.to) != 1 || m.to[0] != "Real@Example.com" {
 		t.Fatalf("sent to %v", m.to)
 	}
-	// A .test address gets the code in the test inbox, not by email.
+	// A .test address gets the code in the test inbox (dev only), not by email.
+	h.TestInbox = true
 	if _, err := h.Handle(context.Background(), json.RawMessage(signUp)); err != nil {
 		t.Fatal(err)
 	}
 	if len(m.to) != 1 {
 		t.Fatalf("emailed a .test address: %v", m.to)
 	}
-	if _, err := mem.GetTestCode(context.Background(), store.EmailHash("a@example.test")); err != nil {
+	if _, err := mem.GetTestCode(context.Background(), store.EmailHash("a@example.test"), h.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

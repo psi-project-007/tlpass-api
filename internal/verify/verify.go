@@ -18,15 +18,16 @@ import (
 )
 
 const (
-	CodeTTL     = 24 * time.Hour      // a code works for 24 hours (AC2)
-	MaxAttempts = 5                   // after 5 wrong codes the code stops working (AC6)
-	ResendGap   = time.Minute         // at most one code a minute
-	SendsPerDay = 5                   // and 5 a day, counting the sign-up code
-	StaleAfter  = 15 * 24 * time.Hour // unverified accounts are deleted after 15 days (AC5)
-	codeDigits  = 6
-	timeLayout  = time.RFC3339
-	testDomain  = ".test"
-	codeSubject = "Your TLPass verification code"
+	CodeTTL      = 24 * time.Hour      // a code works for 24 hours (AC2)
+	TestInboxTTL = 24 * time.Hour      // a test-inbox record expires after a day (TPASS-125)
+	MaxAttempts  = 5                   // after 5 wrong codes the code stops working (AC6)
+	ResendGap    = time.Minute         // at most one code a minute
+	SendsPerDay  = 5                   // and 5 a day, counting the sign-up code
+	StaleAfter   = 15 * 24 * time.Hour // unverified accounts are deleted after 15 days (AC5)
+	codeDigits   = 6
+	timeLayout   = time.RFC3339
+	testDomain   = ".test"
+	codeSubject  = "Your TLPass verification code"
 )
 
 // Sender sends one plain-text email.
@@ -51,6 +52,8 @@ type Service struct {
 	Store store.Store
 	Mail  Sender
 	Now   func() time.Time
+	// TestInbox keeps .test codes readable through GET /test-inbox. Dev and local only.
+	TestInbox bool
 }
 
 // NewCode returns a random 6-digit code.
@@ -102,10 +105,14 @@ func (s *Service) Issue(prev store.Verification) (code string, next store.Verifi
 	}, true, nil
 }
 
-// Deliver sends the code. A .test address gets it in the test inbox, never by email.
+// Deliver sends the code. A reserved .test address never gets email: where TestInbox is
+// on (dev, local) its code goes to the test inbox for a day, and elsewhere it is dropped.
 func (s *Service) Deliver(ctx context.Context, email, code string) error {
 	if IsTestAddress(email) {
-		return s.Store.PutTestCode(ctx, store.EmailHash(email), code, s.Now().UTC().Format(timeLayout))
+		if !s.TestInbox {
+			return nil
+		}
+		return s.Store.PutTestCode(ctx, store.EmailHash(email), code, s.Now().Add(TestInboxTTL))
 	}
 	text := "Your TLPass verification code is " + code + ".\n\n" +
 		"It works for 24 hours. If you did not create a TLPass account, you can ignore this email.\n"

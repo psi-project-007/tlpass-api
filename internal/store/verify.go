@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -64,8 +65,10 @@ type VerifyStore interface {
 	DeleteAccount(ctx context.Context, userID, emailHash string) error
 	// PutTestCode and GetTestCode keep the last code sent to a reserved .test address,
 	// so end-to-end tests can read it; they are never used for any other address.
-	PutTestCode(ctx context.Context, emailHash, code, at string) error
-	GetTestCode(ctx context.Context, emailHash string) (string, error)
+	// The record expires at `expires` (DynamoDB ttl), and GetTestCode treats it as gone from
+	// then on, since TTL deletion can lag.
+	PutTestCode(ctx context.Context, emailHash, code string, expires time.Time) error
+	GetTestCode(ctx context.Context, emailHash string, now time.Time) (string, error)
 }
 
 // ---- Memory ----
@@ -208,21 +211,26 @@ func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) erro
 	return nil
 }
 
-func (m *Memory) PutTestCode(_ context.Context, emailHash, code, _ string) error {
+func (m *Memory) PutTestCode(_ context.Context, emailHash, code string, expires time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.testCodes[emailHash] = code
+	m.testCodes[emailHash] = testCode{code: code, expires: expires}
 	return nil
 }
 
-func (m *Memory) GetTestCode(_ context.Context, emailHash string) (string, error) {
+func (m *Memory) GetTestCode(_ context.Context, emailHash string, now time.Time) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.testCodes[emailHash]
-	if !ok {
+	if !ok || !now.Before(c.expires) {
 		return "", ErrNotFound
 	}
-	return c, nil
+	return c.code, nil
+}
+
+type testCode struct {
+	code    string
+	expires time.Time
 }
 
 // ---- Dynamo ----
@@ -467,23 +475,27 @@ func isProfileKey(k map[string]types.AttributeValue) bool {
 	return ok && sk.Value == profileSK
 }
 
-func (d *Dynamo) PutTestCode(ctx context.Context, emailHash, code, at string) error {
+func (d *Dynamo) PutTestCode(ctx context.Context, emailHash, code string, expires time.Time) error {
 	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: &d.Table,
 		Item: withKey(map[string]types.AttributeValue{
-			"code":   &types.AttributeValueMemberS{Value: code},
-			"sentAt": &types.AttributeValueMemberS{Value: at},
+			"code": &types.AttributeValueMemberS{Value: code},
+			"ttl":  &types.AttributeValueMemberN{Value: strconv.FormatInt(expires.Unix(), 10)},
 		}, emailPK(emailHash), testInboxSK),
 	})
 	return err
 }
 
-func (d *Dynamo) GetTestCode(ctx context.Context, emailHash string) (string, error) {
+func (d *Dynamo) GetTestCode(ctx context.Context, emailHash string, now time.Time) (string, error) {
 	var r struct {
 		Code string `dynamodbav:"code"`
+		TTL  int64  `dynamodbav:"ttl"`
 	}
 	if err := d.get(ctx, emailPK(emailHash), testInboxSK, &r); err != nil {
 		return "", err
+	}
+	if r.TTL <= now.Unix() {
+		return "", ErrNotFound
 	}
 	return r.Code, nil
 }

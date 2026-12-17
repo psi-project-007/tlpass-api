@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ const signupEmail = "flow-1@example.test"
 // signUp runs the real pre-signup trigger against the handler's store, as Cognito would.
 func signUp(t *testing.T, h *Handler, user, email string) {
 	t.Helper()
-	tr := &triggers.Handler{Store: h.Store, Now: h.Now}
+	tr := &triggers.Handler{Store: h.Store, Now: h.Now, TestInbox: h.TestInbox}
 	ev := `{"triggerSource":"PreSignUp_SignUp","userName":"` + user + `","request":{"userAttributes":{"email":"` +
 		email + `"}},"response":{}}`
 	if _, err := tr.Handle(context.Background(), []byte(ev)); err != nil {
@@ -172,23 +173,42 @@ func TestResendAnswers202ForAnyEmail(t *testing.T) {
 }
 
 // The test inbox is off unless turned on, and never answers for a real address.
+// The same fake address, with the test inbox off and on (TPASS-125 AC3): off, sign-up and
+// resend store no code and the route is closed; on, the code is readable for a day.
 func TestTestInboxIsOffByDefaultAndTestOnly(t *testing.T) {
-	h := newHandler()
-	signUp(t, h, userA, signupEmail)
-	get := func(email string) int {
-		res, _ := h.Handle(context.Background(), request{RouteKey: "GET /test-inbox",
-			QueryStringParameters: map[string]string{"email": email}})
-		return res.StatusCode
-	}
-	if s := get(signupEmail); s != http.StatusNotFound {
-		t.Fatalf("off: %d", s)
-	}
-	h.TestInbox = true
-	if s := get(signupEmail); s != http.StatusOK {
-		t.Fatalf("on: %d", s)
-	}
-	_ = h.Store.PutTestCode(context.Background(), store.EmailHash("real@example.com"), "123456", "x")
-	if s := get("real@example.com"); s != http.StatusNotFound {
-		t.Fatalf("real address: %d", s)
+	ctx := context.Background()
+	for _, on := range []bool{false, true} {
+		h := newHandler()
+		h.TestInbox = on
+		signUp(t, h, userA, signupEmail)
+		h.Now = func() time.Time { return fixedNow.Add(2 * time.Minute) }
+		if s := post(t, h, "POST /verify-email/resend", `{"email":"`+signupEmail+`"}`); s != http.StatusAccepted {
+			t.Fatalf("resend: %d", s)
+		}
+		get := func(email string) int {
+			res, _ := h.Handle(ctx, request{RouteKey: "GET /test-inbox", QueryStringParameters: map[string]string{"email": email}})
+			return res.StatusCode
+		}
+		_, stored := h.Store.GetTestCode(ctx, store.EmailHash(signupEmail), h.Now())
+		if !on {
+			if !errors.Is(stored, store.ErrNotFound) {
+				t.Fatalf("off: a code was stored (%v)", stored)
+			}
+			if s := get(signupEmail); s != http.StatusNotFound {
+				t.Fatalf("off: %d", s)
+			}
+			continue
+		}
+		if stored != nil || get(signupEmail) != http.StatusOK {
+			t.Fatalf("on: %v", stored)
+		}
+		h.Now = func() time.Time { return fixedNow.Add(2*time.Minute + 24*time.Hour) }
+		if s := get(signupEmail); s != http.StatusNotFound {
+			t.Fatalf("after a day: %d", s)
+		}
+		_ = h.Store.PutTestCode(ctx, store.EmailHash("real@example.com"), "123456", h.Now().Add(time.Hour))
+		if s := get("real@example.com"); s != http.StatusNotFound {
+			t.Fatalf("real address: %d", s)
+		}
 	}
 }

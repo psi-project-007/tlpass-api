@@ -210,6 +210,11 @@ func TestSessionContract(t *testing.T) {
 	}
 }
 
+var (
+	inboxNow    = time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	inboxExpiry = inboxNow.Add(24 * time.Hour)
+)
+
 // The email verification state (TLP-002) behaves the same in both stores.
 func TestVerificationContract(t *testing.T) {
 	ctx := context.Background()
@@ -292,11 +297,14 @@ func TestVerificationContract(t *testing.T) {
 			if stale, _ := s.ListUnverified(ctx, "2026-12-31T00:00:00Z"); len(stale) != 1 || stale[0].UserID != "v2" {
 				t.Fatalf("unverified after verify %+v", stale)
 			}
-			if err := s.PutTestCode(ctx, "ve2", "123456", "2026-12-17T10:00:00Z"); err != nil {
+			if err := s.PutTestCode(ctx, "ve2", "123456", inboxExpiry); err != nil {
 				t.Fatal(err)
 			}
-			if c, err := s.GetTestCode(ctx, "ve2"); err != nil || c != "123456" {
+			if c, err := s.GetTestCode(ctx, "ve2", inboxNow); err != nil || c != "123456" {
 				t.Fatalf("test code %q %v", c, err)
+			}
+			if _, err := s.GetTestCode(ctx, "ve2", inboxExpiry); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("test code after it expired: %v", err)
 			}
 			// The cleanup's claim wins over a later verification, and loses to an earlier one.
 			if err := s.ClaimCleanup(ctx, "v1", "2026-12-17T12:00:00Z"); !errors.Is(err, ErrVerified) {
@@ -320,7 +328,7 @@ func TestVerificationContract(t *testing.T) {
 			for _, check := range []error{
 				func() error { _, _, e := s.GetVerification(ctx, "v2"); return e }(),
 				func() error { _, e := s.FindUser(ctx, "ve2"); return e }(),
-				func() error { _, e := s.GetTestCode(ctx, "ve2"); return e }(),
+				func() error { _, e := s.GetTestCode(ctx, "ve2", inboxNow); return e }(),
 				func() error { _, e := s.GetSession(ctx, "v2", "s1"); return e }(),
 			} {
 				if !errors.Is(check, ErrNotFound) {
@@ -341,7 +349,7 @@ func TestVerificationContract(t *testing.T) {
 			if err := s.CreateSignup(ctx, "v3b", "ve3", "2026-12-17T12:00:01Z", Verification{CodeHash: "h3b"}); err != nil {
 				t.Fatalf("replacement sign-up: %v", err)
 			}
-			if err := s.PutTestCode(ctx, "ve3", "654321", "2026-12-17T12:00:01Z"); err != nil {
+			if err := s.PutTestCode(ctx, "ve3", "654321", inboxExpiry); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.DeleteAccount(ctx, "v3", "ve3"); err != nil {
@@ -350,7 +358,7 @@ func TestVerificationContract(t *testing.T) {
 			if id, err := s.FindUser(ctx, "ve3"); err != nil || id != "v3b" {
 				t.Fatalf("replacement lost its prelogin: %q %v", id, err)
 			}
-			if c, err := s.GetTestCode(ctx, "ve3"); err != nil || c != "654321" {
+			if c, err := s.GetTestCode(ctx, "ve3", inboxNow); err != nil || c != "654321" {
 				t.Fatalf("replacement lost its test code: %q %v", c, err)
 			}
 		})

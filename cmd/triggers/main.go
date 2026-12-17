@@ -44,6 +44,8 @@ func main() {
 		Store: &store.Dynamo{DB: dynamodb.NewFromConfig(cfg), Table: os.Getenv("TABLE_NAME")},
 		Now:   time.Now,
 		Mail:  mail.FromEnv(ssm.NewFromConfig(cfg), os.Getenv("BREVO_KEY_PARAM"), os.Getenv("MAIL_FROM")),
+		// Dev only (TPASS-125): without it, codes for .test addresses are dropped.
+		TestInbox: os.Getenv("TEST_INBOX") == "1",
 	}
 	// The pool id cannot be set on the function attached to the pool as its trigger (the
 	// pool depends on it), so the stack runs the cleanup as a second function from this

@@ -190,17 +190,32 @@ func TestUnknownAndVerifiedEmailsSendNothing(t *testing.T) {
 // A reserved .test address gets its code in the test inbox and never by email.
 func TestTestAddressesUseTheTestInbox(t *testing.T) {
 	ctx := context.Background()
-	s, _, _ := setup(t, "a@example.com")
+	s, now, _ := setup(t, "a@example.com")
+	// Off (production): the code is dropped, neither stored nor emailed.
 	if err := s.Deliver(ctx, "e2e-1@example.test", "123456"); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := s.Store.GetTestCode(ctx, store.EmailHash("E2E-1@example.test")); err != nil || c != "123456" {
+	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("e2e-1@example.test"), *now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stored with the test inbox off: %v", err)
+	}
+	if n := len(s.Mail.(*fakeMail).out); n != 0 {
+		t.Fatalf("emailed a .test address: %d", n)
+	}
+	// On (dev): stored for a day.
+	s.TestInbox = true
+	if err := s.Deliver(ctx, "e2e-1@example.test", "123456"); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.Store.GetTestCode(ctx, store.EmailHash("E2E-1@example.test"), *now); err != nil || c != "123456" {
 		t.Fatalf("test inbox %q %v", c, err)
+	}
+	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("e2e-1@example.test"), now.Add(TestInboxTTL)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("readable after a day: %v", err)
 	}
 	if err := s.Deliver(ctx, "a@example.com", "654321"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("a@example.com")); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Store.GetTestCode(ctx, store.EmailHash("a@example.com"), *now); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("a real address went to the test inbox")
 	}
 	if n := len(s.Mail.(*fakeMail).out); n != 1 {
