@@ -70,8 +70,8 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	// POST /local/expire-code backdates the pending code of an email so it has expired, the
-	// local stand-in for backdating the dev table (TPASS-129 AC2).
+	// POST /local/expire-code backdates the pending code of an email so it has expired and a
+	// resend is allowed, the local stand-in for e2e/table.ts on the dev table (TPASS-129 AC2).
 	http.HandleFunc("/local/expire-code", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", *origin)
 		w.Header().Set("Access-Control-Allow-Headers", "content-type")
@@ -100,6 +100,8 @@ func main() {
 		}
 		next := v
 		next.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+		// Sent long enough ago that a resend is allowed at once.
+		next.SentAt = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
 		if err := h.Store.SetVerification(ctx, user, v, next); err != nil {
 			http.Error(w, "conflict", http.StatusConflict)
 			return
