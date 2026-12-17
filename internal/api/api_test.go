@@ -39,9 +39,16 @@ const userB = "22222222-bbbb-4bbb-8bbb-222222222222"
 func newVerifiedHandler(t *testing.T) *Handler {
 	t.Helper()
 	h := newHandler()
+	ctx := context.Background()
 	for _, u := range []string{userA, userB} {
-		p := store.Profile{EmailVerifiedAt: "2026-12-09T09:00:00Z", CreatedAt: "2026-12-09T09:00:00Z"}
-		if err := h.Store.CreateProfile(context.Background(), u, store.EmailHash(u+"@example.test"), p); err != nil {
+		hash := store.EmailHash(u + "@example.test")
+		if err := h.Store.CreateSignup(ctx, u, hash, "2026-12-09T09:00:00Z", store.Verification{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Store.VerifyEmail(ctx, u, "2026-12-09T09:30:00Z"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Store.CreateProfile(ctx, u, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -150,7 +157,7 @@ func TestPreloginSameShapeForRegisteredAndUnknown(t *testing.T) {
 	h := newHandler()
 	ctx := context.Background()
 	stored := store.KDF{Type: "argon2id", Memory: 128, Iterations: 4, Parallelism: 4}
-	if err := h.Store.CreateSignup(ctx, userA, EmailHash("demo@example.test"), "2026-12-09T12:00:00Z"); err != nil {
+	if err := h.Store.CreateSignup(ctx, userA, EmailHash("demo@example.test"), "2026-12-09T12:00:00Z", store.Verification{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.Store.CreateProfile(ctx, userA, EmailHash("demo@example.test"), store.Profile{
@@ -159,7 +166,7 @@ func TestPreloginSameShapeForRegisteredAndUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	const otherUser = "22222222-bbbb-4bbb-8bbb-222222222222"
-	if err := h.Store.CreateSignup(ctx, otherUser, EmailHash("pending@example.test"), "2026-12-09T12:00:00Z"); err != nil {
+	if err := h.Store.CreateSignup(ctx, otherUser, EmailHash("pending@example.test"), "2026-12-09T12:00:00Z", store.Verification{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -591,7 +598,7 @@ func TestItemWritesNeedVerifiedEmail(t *testing.T) {
 	path := map[string]string{"id": itemID1}
 
 	// No profile yet: the Cognito sign-up record only.
-	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash("demo@example.test"), "2026-12-09T09:00:00Z"); err != nil {
+	if err := h.Store.CreateSignup(context.Background(), userA, store.EmailHash("demo@example.test"), "2026-12-09T09:00:00Z", store.Verification{}); err != nil {
 		t.Fatal(err)
 	}
 	s, body := call(t, h, "POST /items", create, nil, userClaims)

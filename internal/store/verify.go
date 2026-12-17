@@ -1,0 +1,340 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+// Verification is the email code state on a sign-up record (TLP-002). Only the code's
+// SHA-256 hash is stored, never the code.
+type Verification struct {
+	CodeHash  string `dynamodbav:"verifyCodeHash,omitempty"`
+	ExpiresAt string `dynamodbav:"verifyExpiresAt,omitempty"`
+	Attempts  int    `dynamodbav:"verifyAttempts"`
+	SentAt    string `dynamodbav:"verifySentAt,omitempty"`
+	// SentDay and SentCount count the codes sent on one UTC day, for the resend limit.
+	SentDay   string `dynamodbav:"verifySentDay,omitempty"`
+	SentCount int    `dynamodbav:"verifySentCount"`
+}
+
+// Unverified is a sign-up still waiting for its email to be verified (GSI1PK = UNVERIFIED).
+type Unverified struct {
+	UserID    string
+	EmailHash string
+	CreatedAt string
+}
+
+// ErrVerified means the email is already verified, so there is no code to change.
+var ErrVerified = errors.New("email already verified")
+
+// VerifyStore is what email verification needs (TLP-002, TPASS-24). Dynamo and Memory implement it.
+type VerifyStore interface {
+	// FindUser returns the user id the sign-up stored for an email hash; ErrNotFound otherwise.
+	FindUser(ctx context.Context, emailHash string) (string, error)
+	// GetVerification returns the code state and, once verified, emailVerifiedAt.
+	GetVerification(ctx context.Context, userID string) (Verification, string, error)
+	// SetVerification replaces the code state; ErrVerified once the email is verified,
+	// ErrNotFound without a sign-up record.
+	SetVerification(ctx context.Context, userID string, v Verification) error
+	// VerifyEmail sets emailVerifiedAt, drops the code and takes the record out of the
+	// UNVERIFIED index; ErrVerified if it was already verified.
+	VerifyEmail(ctx context.Context, userID, at string) error
+	// ListUnverified returns sign-ups created before `before` that are still unverified.
+	ListUnverified(ctx context.Context, before string) ([]Unverified, error)
+	// DeleteAccount removes every record of a user and the prelogin record of the email.
+	DeleteAccount(ctx context.Context, userID, emailHash string) error
+	// PutTestCode and GetTestCode keep the last code sent to a reserved .test address,
+	// so end-to-end tests can read it; they are never used for any other address.
+	PutTestCode(ctx context.Context, emailHash, code, at string) error
+	GetTestCode(ctx context.Context, emailHash string) (string, error)
+}
+
+// ---- Memory ----
+
+type memVerify struct {
+	v          Verification
+	verifiedAt string
+	createdAt  string
+	emailHash  string
+}
+
+func (m *Memory) FindUser(_ context.Context, emailHash string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, r := range m.verify {
+		if r.emailHash == emailHash {
+			return id, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+func (m *Memory) GetVerification(_ context.Context, userID string) (Verification, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.verify[userID]
+	if !ok {
+		return Verification{}, "", ErrNotFound
+	}
+	return r.v, r.verifiedAt, nil
+}
+
+func (m *Memory) SetVerification(_ context.Context, userID string, v Verification) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.verify[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.verifiedAt != "" {
+		return ErrVerified
+	}
+	r.v = v
+	m.verify[userID] = r
+	return nil
+}
+
+func (m *Memory) VerifyEmail(_ context.Context, userID, at string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.verify[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.verifiedAt != "" {
+		return ErrVerified
+	}
+	r.verifiedAt, r.v = at, Verification{}
+	m.verify[userID] = r
+	if p, ok := m.profiles[userID]; ok {
+		p.EmailVerifiedAt = at
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
+func (m *Memory) ListUnverified(_ context.Context, before string) ([]Unverified, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Unverified{}
+	for id, r := range m.verify {
+		if r.verifiedAt == "" && r.createdAt < before {
+			out = append(out, Unverified{UserID: id, EmailHash: r.emailHash, CreatedAt: r.createdAt})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
+	return out, nil
+}
+
+func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.verify, userID)
+	delete(m.signups, userID)
+	delete(m.profiles, userID)
+	delete(m.items, userID)
+	delete(m.prelogins, emailHash)
+	delete(m.testCodes, emailHash)
+	for k := range m.sessions {
+		if strings.HasPrefix(k, userID+"/") {
+			delete(m.sessions, k)
+		}
+	}
+	return nil
+}
+
+func (m *Memory) PutTestCode(_ context.Context, emailHash, code, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.testCodes[emailHash] = code
+	return nil
+}
+
+func (m *Memory) GetTestCode(_ context.Context, emailHash string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.testCodes[emailHash]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return c, nil
+}
+
+// ---- Dynamo ----
+
+const (
+	testInboxSK = "TESTINBOX"
+	gsi1        = "GSI1"
+)
+
+type signupRecord struct {
+	Verification
+	EmailHash       string `dynamodbav:"emailHash"`
+	CreatedAt       string `dynamodbav:"createdAt"`
+	EmailVerifiedAt string `dynamodbav:"emailVerifiedAt,omitempty"`
+}
+
+func (d *Dynamo) FindUser(ctx context.Context, emailHash string) (string, error) {
+	var r struct {
+		UserID string `dynamodbav:"userId"`
+	}
+	if err := d.get(ctx, emailPK(emailHash), preloginSK, &r); err != nil {
+		return "", err
+	}
+	if r.UserID == "" {
+		return "", ErrNotFound
+	}
+	return r.UserID, nil
+}
+
+func (d *Dynamo) GetVerification(ctx context.Context, userID string) (Verification, string, error) {
+	var r signupRecord
+	if err := d.get(ctx, userPK(userID), profileSK, &r); err != nil {
+		return Verification{}, "", err
+	}
+	return r.Verification, r.EmailVerifiedAt, nil
+}
+
+func (d *Dynamo) SetVerification(ctx context.Context, userID string, v Verification) error {
+	vals, err := attributevalue.MarshalMap(map[string]any{
+		":h": v.CodeHash, ":e": v.ExpiresAt, ":a": v.Attempts, ":s": v.SentAt, ":d": v.SentDay, ":c": v.SentCount,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("SET verifyCodeHash = :h, verifyExpiresAt = :e, verifyAttempts = :a, " +
+			"verifySentAt = :s, verifySentDay = :d, verifySentCount = :c"),
+		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"),
+		ExpressionAttributeValues: vals,
+	})
+	if isConditionFailed(err) {
+		return d.whyNot(ctx, userID)
+	}
+	return err
+}
+
+// whyNot tells a failed conditional update on the sign-up record apart: no record, or verified.
+func (d *Dynamo) whyNot(ctx context.Context, userID string) error {
+	_, at, err := d.GetVerification(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if at != "" {
+		return ErrVerified
+	}
+	return ErrConflict
+}
+
+func (d *Dynamo) VerifyEmail(ctx context.Context, userID, at string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("SET emailVerifiedAt = :at REMOVE GSI1PK, GSI1SK, verifyCodeHash, " +
+			"verifyExpiresAt, verifyAttempts, verifySentAt, verifySentDay, verifySentCount"),
+		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(emailVerifiedAt)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}},
+	})
+	if isConditionFailed(err) {
+		return d.whyNot(ctx, userID)
+	}
+	return err
+}
+
+func (d *Dynamo) ListUnverified(ctx context.Context, before string) ([]Unverified, error) {
+	out := []Unverified{}
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		IndexName:              aws.String(gsi1),
+		KeyConditionExpression: aws.String("GSI1PK = :pk AND GSI1SK < :before"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk":     &types.AttributeValueMemberS{Value: unverified},
+			":before": &types.AttributeValueMemberS{Value: before},
+		},
+	}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			var r struct {
+				PK        string `dynamodbav:"PK"`
+				EmailHash string `dynamodbav:"emailHash"`
+				CreatedAt string `dynamodbav:"createdAt"`
+			}
+			if err := attributevalue.UnmarshalMap(av, &r); err != nil {
+				return nil, err
+			}
+			out = append(out, Unverified{UserID: strings.TrimPrefix(r.PK, "USER#"), EmailHash: r.EmailHash, CreatedAt: r.CreatedAt})
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+}
+
+// DeleteAccount deletes every record under the user's partition, then the prelogin and
+// test inbox records of the email. An unverified account holds only its profile and sessions.
+func (d *Dynamo) DeleteAccount(ctx context.Context, userID, emailHash string) error {
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk"),
+		ProjectionExpression:   aws.String("PK, SK"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+		},
+	}
+	keys := []map[string]types.AttributeValue{}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, res.Items...)
+		if len(res.LastEvaluatedKey) == 0 {
+			break
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+	if emailHash != "" {
+		keys = append(keys, key(emailPK(emailHash), preloginSK), key(emailPK(emailHash), testInboxSK))
+	}
+	for _, k := range keys {
+		if _, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.Table, Key: k}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Dynamo) PutTestCode(ctx context.Context, emailHash, code, at string) error {
+	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &d.Table,
+		Item: withKey(map[string]types.AttributeValue{
+			"code":   &types.AttributeValueMemberS{Value: code},
+			"sentAt": &types.AttributeValueMemberS{Value: at},
+		}, emailPK(emailHash), testInboxSK),
+	})
+	return err
+}
+
+func (d *Dynamo) GetTestCode(ctx context.Context, emailHash string) (string, error) {
+	var r struct {
+		Code string `dynamodbav:"code"`
+	}
+	if err := d.get(ctx, emailPK(emailHash), testInboxSK, &r); err != nil {
+		return "", err
+	}
+	return r.Code, nil
+}

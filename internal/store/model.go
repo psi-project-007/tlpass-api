@@ -86,9 +86,11 @@ type Store interface {
 	GetProfile(ctx context.Context, userID string) (Profile, error)
 	// CreateSignup writes the unverified profile (GSI1PK = UNVERIFIED) and the prelogin record
 	// with the user id, at Cognito sign-up (TLP-001); ErrExists if a profile exists.
-	CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error
+	// It also stores the first email code (TLP-002).
+	CreateSignup(ctx context.Context, userID, emailHash, createdAt string, v Verification) error
 	// CreateProfile sets up the vault on the profile and copies the KDF settings to the
-	// prelogin record (TLP-037); ErrExists if the vault is already set up.
+	// prelogin record (TLP-037); ErrExists if the vault is already set up. It never sets
+	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
@@ -116,6 +118,8 @@ type Store interface {
 	// DeleteSession deletes a session record, which ends that sign-in on every route (TLP-006).
 	// Deleting one that is already gone is not an error.
 	DeleteSession(ctx context.Context, userID, sessionID string) error
+
+	VerifyStore
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

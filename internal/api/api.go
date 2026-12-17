@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/psi-project-007/tlpass-api/internal/mail"
 	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
+	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
 
 type (
@@ -27,6 +29,28 @@ type Handler struct {
 	Now   func() time.Time
 	// PageSize is the GET /items page size; 0 means the default (pageSize).
 	PageSize int
+	// Mail sends the email codes (TLP-002). Nil sends nothing.
+	Mail verify.Sender
+	// TestInbox turns on GET /test-inbox, which returns the last code sent to a reserved
+	// .test address. Only dev and local runs set it, never production.
+	TestInbox bool
+}
+
+// verifier is the email code service over the handler's store and sender.
+func (h *Handler) verifier() *verify.Service {
+	m := h.Mail
+	if m == nil {
+		m = mail.Discard{}
+	}
+	return &verify.Service{Store: h.Store, Mail: m, Now: h.Now}
+}
+
+// public routes need no Cognito token (TLP-002 runs before the first login).
+var public = map[string]func(h *Handler, ctx context.Context, req request) response{
+	"GET /prelogin":             (*Handler).prelogin,
+	"POST /verify-email":        (*Handler).verifyEmail,
+	"POST /verify-email/resend": (*Handler).resendCode,
+	"GET /test-inbox":           (*Handler).testInbox,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response
@@ -65,8 +89,8 @@ func noStore(res response) response {
 }
 
 func (h *Handler) route(ctx context.Context, req request) (response, error) {
-	if req.RouteKey == "GET /prelogin" {
-		return h.prelogin(ctx, req), nil
+	if fn, ok := public[req.RouteKey]; ok {
+		return fn(h, ctx, req), nil
 	}
 	fn, ok := routes[req.RouteKey]
 	if !ok && req.RouteKey != "POST /sessions" {

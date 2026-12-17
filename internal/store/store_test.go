@@ -33,11 +33,19 @@ func stores(t *testing.T) map[string]Store {
 	}
 	_, err := db.CreateTable(context.Background(), &dynamodb.CreateTableInput{
 		TableName:            aws.String(table),
-		AttributeDefinitions: []types.AttributeDefinition{s("PK"), s("SK")},
+		AttributeDefinitions: []types.AttributeDefinition{s("PK"), s("SK"), s("GSI1PK"), s("GSI1SK")},
 		KeySchema: []types.KeySchemaElement{
 			{AttributeName: aws.String("PK"), KeyType: types.KeyTypeHash},
 			{AttributeName: aws.String("SK"), KeyType: types.KeyTypeRange},
 		},
+		GlobalSecondaryIndexes: []types.GlobalSecondaryIndex{{
+			IndexName: aws.String("GSI1"),
+			KeySchema: []types.KeySchemaElement{
+				{AttributeName: aws.String("GSI1PK"), KeyType: types.KeyTypeHash},
+				{AttributeName: aws.String("GSI1SK"), KeyType: types.KeyTypeRange},
+			},
+			Projection: &types.Projection{ProjectionType: types.ProjectionTypeAll},
+		}},
 		BillingMode: types.BillingModePayPerRequest,
 	})
 	if err != nil {
@@ -54,10 +62,10 @@ func TestStoreContract(t *testing.T) {
 			if _, err := s.GetProfile(ctx, "u1"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("missing profile: %v", err)
 			}
-			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z"); err != nil {
+			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z", Verification{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z"); !errors.Is(err, ErrExists) {
+			if err := s.CreateSignup(ctx, "u1", "e1", "2026-12-09T11:59:00Z", Verification{}); !errors.Is(err, ErrExists) {
 				t.Fatalf("second sign-up: %v", err)
 			}
 			if _, err := s.GetProfile(ctx, "u1"); !errors.Is(err, ErrNotFound) {
@@ -101,7 +109,7 @@ func TestStoreContract(t *testing.T) {
 			if err := s.UpdateSettings(ctx, "nobody", want); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("settings missing: %v", err)
 			}
-			if err := s.CreateSignup(ctx, "u2", "e2", "2026-12-09T11:59:00Z"); err != nil {
+			if err := s.CreateSignup(ctx, "u2", "e2", "2026-12-09T11:59:00Z", Verification{}); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.UpdateSettings(ctx, "u2", want); !errors.Is(err, ErrNotFound) {
@@ -197,6 +205,94 @@ func TestSessionContract(t *testing.T) {
 			}
 			if _, err := s.GetSession(ctx, "u1", "j1"); !errors.Is(err, ErrNotFound) {
 				t.Errorf("after delete: %v", err)
+			}
+		})
+	}
+}
+
+// The email verification state (TLP-002) behaves the same in both stores.
+func TestVerificationContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			v := Verification{CodeHash: "h1", ExpiresAt: "2026-12-18T10:00:00Z", SentAt: "2026-12-17T10:00:00Z", SentDay: "2026-12-17", SentCount: 1}
+			if err := s.CreateSignup(ctx, "v1", "ve1", "2026-12-01T10:00:00Z", v); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSignup(ctx, "v2", "ve2", "2026-12-10T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			if id, err := s.FindUser(ctx, "ve1"); err != nil || id != "v1" {
+				t.Fatalf("find %q %v", id, err)
+			}
+			if _, err := s.FindUser(ctx, "nobody"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("find unknown: %v", err)
+			}
+			got, at, err := s.GetVerification(ctx, "v1")
+			if err != nil || got != v || at != "" {
+				t.Fatalf("get %+v %q %v", got, at, err)
+			}
+			v.Attempts = 2
+			if err := s.SetVerification(ctx, "v1", v); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, _ := s.GetVerification(ctx, "v1"); got.Attempts != 2 {
+				t.Fatalf("attempts %d", got.Attempts)
+			}
+			stale, err := s.ListUnverified(ctx, "2026-12-05T00:00:00Z")
+			if err != nil || len(stale) != 1 || stale[0].UserID != "v1" || stale[0].EmailHash != "ve1" {
+				t.Fatalf("stale %+v %v", stale, err)
+			}
+			// Vault setup leaves the email unverified; VerifyEmail verifies it once.
+			if err := s.CreateProfile(ctx, "v1", "ve1", Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"},
+				EmailVerifiedAt: "ignored", CreatedAt: "2026-12-01T10:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			if p, _ := s.GetProfile(ctx, "v1"); p.EmailVerifiedAt != "" {
+				t.Fatalf("setup verified the email: %q", p.EmailVerifiedAt)
+			}
+			if err := s.VerifyEmail(ctx, "v1", "2026-12-17T11:00:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.VerifyEmail(ctx, "v1", "2026-12-17T11:00:01Z"); !errors.Is(err, ErrVerified) {
+				t.Fatalf("second verify: %v", err)
+			}
+			if err := s.SetVerification(ctx, "v1", v); !errors.Is(err, ErrVerified) {
+				t.Fatalf("set after verify: %v", err)
+			}
+			if p, _ := s.GetProfile(ctx, "v1"); p.EmailVerifiedAt != "2026-12-17T11:00:00Z" {
+				t.Fatalf("profile %q", p.EmailVerifiedAt)
+			}
+			if got, at, _ := s.GetVerification(ctx, "v1"); got.CodeHash != "" || at == "" {
+				t.Fatalf("code kept after verify: %+v", got)
+			}
+			if stale, _ := s.ListUnverified(ctx, "2026-12-31T00:00:00Z"); len(stale) != 1 || stale[0].UserID != "v2" {
+				t.Fatalf("unverified after verify %+v", stale)
+			}
+			if err := s.PutTestCode(ctx, "ve2", "123456", "2026-12-17T10:00:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if c, err := s.GetTestCode(ctx, "ve2"); err != nil || c != "123456" {
+				t.Fatalf("test code %q %v", c, err)
+			}
+			if err := s.CreateSession(ctx, "v2", Session{ID: "s1", CreatedAt: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteAccount(ctx, "v2", "ve2"); err != nil {
+				t.Fatal(err)
+			}
+			for _, check := range []error{
+				func() error { _, _, e := s.GetVerification(ctx, "v2"); return e }(),
+				func() error { _, e := s.FindUser(ctx, "ve2"); return e }(),
+				func() error { _, e := s.GetTestCode(ctx, "ve2"); return e }(),
+				func() error { _, e := s.GetSession(ctx, "v2", "s1"); return e }(),
+			} {
+				if !errors.Is(check, ErrNotFound) {
+					t.Fatalf("left after delete: %v", check)
+				}
+			}
+			if err := s.CreateSignup(ctx, "v2b", "ve2", "2026-12-17T10:00:00Z", Verification{}); err != nil {
+				t.Fatalf("sign up again: %v", err)
 			}
 		})
 	}

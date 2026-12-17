@@ -110,15 +110,18 @@ func (d *Dynamo) GetProfile(ctx context.Context, userID string) (Profile, error)
 
 const unverified = "UNVERIFIED"
 
-func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error {
+func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt string, v Verification) error {
 	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+	rec, err := attributevalue.MarshalMap(signupRecord{Verification: v, EmailHash: emailHash, CreatedAt: createdAt})
+	if err != nil {
+		return err
+	}
+	rec["GSI1PK"], rec["GSI1SK"] = str(unverified), str(createdAt)
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{Put: &types.Put{
-				TableName: &d.Table,
-				Item: withKey(map[string]types.AttributeValue{
-					"createdAt": str(createdAt), "GSI1PK": str(unverified), "GSI1SK": str(createdAt),
-				}, userPK(userID), profileSK),
+				TableName:           &d.Table,
+				Item:                withKey(rec, userPK(userID), profileSK),
 				ConditionExpression: aws.String("attribute_not_exists(PK)"),
 			}},
 			{Put: &types.Put{
@@ -136,26 +139,24 @@ func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt 
 func (d *Dynamo) CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error {
 	vals, err := attributevalue.MarshalMap(map[string]any{
 		":kdf": p.KDF, ":slots": p.Slots, ":verifier": p.RecoveryVerifierHash, ":settings": p.Settings,
-		":verified": p.EmailVerifiedAt, ":created": p.CreatedAt, ":user": userID,
+		":created": p.CreatedAt, ":user": userID,
 	})
 	if err != nil {
 		return err
 	}
 	profileVals := map[string]types.AttributeValue{}
-	for _, k := range []string{":kdf", ":slots", ":verifier", ":settings", ":verified", ":created"} {
+	for _, k := range []string{":kdf", ":slots", ":verifier", ":settings", ":created"} {
 		profileVals[k] = vals[k]
 	}
-	// The sign-up record from the pre-signup trigger is updated in place. Setting
-	// emailVerifiedAt stands in for email verification (TLP-002) until it is built, so the
-	// record also leaves the UNVERIFIED index.
+	// The sign-up record from the pre-signup trigger is updated in place. Its email state
+	// (emailVerifiedAt, the code and the UNVERIFIED index) belongs to VerifyEmail (TLP-002).
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{Update: &types.Update{
 				TableName: &d.Table,
 				Key:       key(userPK(userID), profileSK),
 				UpdateExpression: aws.String("SET kdf = :kdf, slots = :slots, recoveryVerifier = :verifier, " +
-					"settings = :settings, emailVerifiedAt = :verified, createdAt = if_not_exists(createdAt, :created) " +
-					"REMOVE GSI1PK, GSI1SK"),
+					"settings = :settings, createdAt = if_not_exists(createdAt, :created)"),
 				ConditionExpression:       aws.String("attribute_not_exists(slots)"),
 				ExpressionAttributeValues: profileVals,
 			}},

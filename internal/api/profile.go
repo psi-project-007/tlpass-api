@@ -79,10 +79,9 @@ func (h *Handler) createProfile(ctx context.Context, req request, user string) r
 		Slots:                body.Slots,
 		RecoveryVerifierHash: hex.EncodeToString(sum[:]),
 		Settings:             store.DefaultSettings,
-		// Stand-in until POST /verify-email (TPASS-127) sets this instead; entry writes
-		// are refused while it is empty (TPASS-180 AC3).
-		EmailVerifiedAt: now,
-		CreatedAt:       now,
+		// emailVerifiedAt is set only by POST /verify-email (TLP-002); until then entry
+		// writes are refused (TPASS-180 AC3).
+		CreatedAt: now,
 	})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "profile_exists")
