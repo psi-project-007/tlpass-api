@@ -20,6 +20,8 @@ type DynamoAPI interface {
 	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+	BatchGetItem(context.Context, *dynamodb.BatchGetItemInput, ...func(*dynamodb.Options)) (*dynamodb.BatchGetItemOutput, error)
+	BatchWriteItem(context.Context, *dynamodb.BatchWriteItemInput, ...func(*dynamodb.Options)) (*dynamodb.BatchWriteItemOutput, error)
 }
 
 // Dynamo is the Store backed by the single TLPass table.
@@ -335,6 +337,99 @@ func (d *Dynamo) CreateItem(ctx context.Context, userID string, it Item) error {
 		return ErrExists
 	}
 	return err
+}
+
+// batchAttempts bounds the BatchGetItem and BatchWriteItem retries of unprocessed keys and items;
+// batchBackoff is the wait before retry n (1, 2, ...). DynamoDB returns unprocessed work when the
+// table is throttled, so the waits grow.
+var (
+	batchAttempts = 5
+	batchBackoff  = func(n int) time.Duration { return time.Duration(50<<n) * time.Millisecond }
+)
+
+// existingItems returns which of these item ids are already stored for the user.
+func (d *Dynamo) existingItems(ctx context.Context, userID string, items []Item) (map[string]bool, error) {
+	keys := make([]map[string]types.AttributeValue, len(items))
+	for i, it := range items {
+		keys[i] = key(userPK(userID), itemPrefix+it.ID)
+	}
+	found := map[string]bool{}
+	pending := map[string]types.KeysAndAttributes{d.Table: {Keys: keys, ProjectionExpression: aws.String("SK")}}
+	for attempt := 0; len(pending) > 0; attempt++ {
+		if attempt == batchAttempts {
+			return nil, errors.New("batch read: unprocessed keys after retries")
+		}
+		if attempt > 0 {
+			time.Sleep(batchBackoff(attempt))
+		}
+		out, err := d.DB.BatchGetItem(ctx, &dynamodb.BatchGetItemInput{RequestItems: pending})
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range out.Responses[d.Table] {
+			if sk, ok := av["SK"].(*types.AttributeValueMemberS); ok {
+				found[strings.TrimPrefix(sk.Value, itemPrefix)] = true
+			}
+		}
+		pending = out.UnprocessedKeys
+	}
+	return found, nil
+}
+
+// CreateItems writes new items with BatchWriteItem (TPASS-210), retrying unprocessed items.
+// BatchWriteItem has no condition, so ids that are already stored are read first with
+// BatchGetItem and left untouched: they come back in existing, never overwritten. The ids are
+// fresh random UUIDs from the browser, so only a replay of the same request can collide.
+// On an error, saved still lists every item that was written before it.
+func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (saved []Item, existing []string, err error) {
+	found, err := d.existingItems(ctx, userID, items)
+	if err != nil {
+		return nil, nil, err
+	}
+	byKey := map[string]Item{}
+	var requests []types.WriteRequest
+	for _, it := range items {
+		if found[it.ID] {
+			existing = append(existing, it.ID)
+			continue
+		}
+		av, err := itemRecord(userID, it)
+		if err != nil {
+			return nil, nil, err
+		}
+		byKey[itemPrefix+it.ID] = it
+		requests = append(requests, types.WriteRequest{PutRequest: &types.PutRequest{Item: av}})
+	}
+	written := func(left []types.WriteRequest) []Item {
+		pending := map[string]bool{}
+		for _, r := range left {
+			pending[r.PutRequest.Item["SK"].(*types.AttributeValueMemberS).Value] = true
+		}
+		var out []Item
+		for _, it := range items {
+			if _, ok := byKey[itemPrefix+it.ID]; ok && !pending[itemPrefix+it.ID] {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	for attempt := 0; len(requests) > 0; attempt++ {
+		if attempt == batchAttempts {
+			return written(requests), existing, errors.New("batch write: unprocessed items after retries")
+		}
+		if attempt > 0 {
+			time.Sleep(batchBackoff(attempt))
+		}
+		out, err := d.DB.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
+			RequestItems: map[string][]types.WriteRequest{d.Table: requests},
+		})
+		if err != nil {
+			// A failed call writes nothing; the earlier rounds stand.
+			return written(requests), existing, err
+		}
+		requests = out.UnprocessedItems[d.Table]
+	}
+	return written(nil), existing, nil
 }
 
 func (d *Dynamo) UpdateItem(ctx context.Context, userID string, it Item) (Item, error) {

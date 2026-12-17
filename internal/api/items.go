@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
@@ -112,9 +113,10 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 	return jsonResponse(http.StatusCreated, it)
 }
 
-// createItems saves up to 25 new entries in one call, for CSV import. Each is written on its own
-// with the same create-only condition as a single POST, so a stopped import keeps what was saved,
-// and sending a batch again reports those ids under "existing" instead of failing.
+// createItems saves up to 25 new entries in one call, for CSV import (TPASS-210). The store
+// writes them with BatchWriteItem and leaves ids that are already stored untouched, so sending
+// a batch again reports those under "existing". When the write fails part way, the answer is
+// 500 batch_incomplete and still lists the entries that were saved, so the browser can count them.
 func (h *Handler) createItems(ctx context.Context, req request, user string) response {
 	var body struct {
 		Items []itemBody `json:"items"`
@@ -123,32 +125,33 @@ func (h *Handler) createItems(ctx context.Context, req request, user string) res
 		return errorResponse(http.StatusBadRequest, "invalid_batch")
 	}
 	seen := make(map[string]bool, len(body.Items))
-	for _, b := range body.Items {
+	items := make([]store.Item, len(body.Items))
+	now := h.now()
+	for i, b := range body.Items {
 		if !itemID.MatchString(b.ID) || !b.valid() || seen[b.ID] {
 			return errorResponse(http.StatusBadRequest, "invalid_item")
 		}
 		seen[b.ID] = true
+		items[i] = store.Item{
+			ID: b.ID, Data: b.Data, Priority: b.Priority, LastChangedAt: b.LastChangedAt,
+			Version: 1, UpdatedAt: now,
+		}
 	}
 	if res := h.requireVerified(ctx, user); res != nil {
 		return *res
 	}
-	created, existing := []store.Item{}, []string{}
-	for _, b := range body.Items {
-		it := store.Item{
-			ID: b.ID, Data: b.Data, Priority: b.Priority, LastChangedAt: b.LastChangedAt,
-			Version: 1, UpdatedAt: h.now(),
-		}
-		err := h.Store.CreateItem(ctx, user, it)
-		switch {
-		case errors.Is(err, store.ErrExists):
-			existing = append(existing, b.ID)
-		case err != nil:
-			return internal(err)
-		default:
-			created = append(created, it)
-		}
+	saved, existing, err := h.Store.CreateItems(ctx, user, items)
+	if saved == nil {
+		saved = []store.Item{}
 	}
-	return jsonResponse(http.StatusCreated, map[string]any{"items": created, "existing": existing})
+	if existing == nil {
+		existing = []string{}
+	}
+	if err != nil {
+		slog.Error("batch create failed", "saved", len(saved), "err", err)
+		return jsonResponse(http.StatusInternalServerError, map[string]any{"error": "batch_incomplete", "items": saved, "existing": existing})
+	}
+	return jsonResponse(http.StatusCreated, map[string]any{"items": saved, "existing": existing})
 }
 
 // save writes it as the next version after `from`, or answers 409 with the stored copy (TLP-028).

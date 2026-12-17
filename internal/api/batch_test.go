@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -96,6 +97,50 @@ func TestCreateItemsBatchNeedsVerifiedEmail(t *testing.T) {
 	}
 	_, body = call(t, h, "GET /items", "", nil, userClaims)
 	if n := len(body["items"].([]any)); n != 0 {
+		t.Errorf("stored items: %d", n)
+	}
+}
+
+// partialStore saves the first `keep` entries of the call numbered `failOn`, then fails,
+// like a batch write that stops part way.
+type partialStore struct {
+	*store.Memory
+	call, failOn, keep int
+}
+
+func (p *partialStore) CreateItems(ctx context.Context, user string, items []store.Item) ([]store.Item, []string, error) {
+	p.call++
+	if p.call != p.failOn {
+		return p.Memory.CreateItems(ctx, user, items)
+	}
+	saved, existing, err := p.Memory.CreateItems(ctx, user, items[:p.keep])
+	if err != nil {
+		return saved, existing, err
+	}
+	return saved, existing, errors.New("throttled")
+}
+
+// TPASS-210 AC1/AC3: a batch that fails part way answers 500 batch_incomplete and still lists
+// the entries it saved, so the browser counts 13 of 30 (10 + 3), not 10.
+func TestCreateItemsBatchReportsWhatWasSavedOnFailure(t *testing.T) {
+	h := newVerifiedHandler(t)
+	ps := &partialStore{Memory: h.Store.(*store.Memory), failOn: 2, keep: 3}
+	h.Store = ps
+	ids := fakeIDs(30)
+
+	if s, body := call(t, h, "POST /items", batchJSON(ids[:10]...), nil, userClaims); s != http.StatusCreated || len(body["items"].([]any)) != 10 {
+		t.Fatalf("batch one: %d %v", s, body)
+	}
+	s, body := call(t, h, "POST /items", batchJSON(ids[10:20]...), nil, userClaims)
+	if s != http.StatusInternalServerError || body["error"] != "batch_incomplete" || len(body["items"].([]any)) != 3 {
+		t.Fatalf("batch two: %d %v", s, body)
+	}
+	saved := body["items"].([]any)
+	if saved[0].(map[string]any)["id"] != ids[10] || saved[2].(map[string]any)["id"] != ids[12] {
+		t.Errorf("reported %v", saved)
+	}
+	_, body = call(t, h, "GET /items", "", nil, userClaims)
+	if n := len(body["items"].([]any)); n != 13 {
 		t.Errorf("stored items: %d", n)
 	}
 }
