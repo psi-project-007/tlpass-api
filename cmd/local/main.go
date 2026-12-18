@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
@@ -38,8 +39,9 @@ func main() {
 	flag.Parse()
 
 	// The test inbox is on, so the portal's offline e2e tests read the email codes.
-	h := &api.Handler{Store: store.NewMemory(), Now: time.Now, TestInbox: true}
-	signups := &triggers.Handler{Store: h.Store, Now: time.Now, TestInbox: true}
+	mem := store.NewMemory()
+	h := &api.Handler{Store: mem, Now: time.Now, TestInbox: true}
+	signups := &triggers.Handler{Store: h.Store, Now: time.Now, TestInbox: true, HumanCheck: testKeyCheck{}}
 
 	// POST /local/signup stands in for Cognito's sign-up: it runs the real pre-signup
 	// trigger for the user id the X-Local-User email maps to, which writes the unverified
@@ -109,6 +111,49 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	// POST /local/preauth and /local/postauth stand in for Cognito's sign-in: the offline
+	// login runs the real pre-authentication trigger before it checks the password, and the
+	// post-authentication trigger after the MFA code (TLP-005). A refusal answers 403 with
+	// the trigger's error, like Cognito's UserLambdaValidationException.
+	for path, source := range map[string]string{
+		"/local/preauth": "PreAuthentication_Authentication", "/local/postauth": "PostAuthentication_Authentication",
+	} {
+		http.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Email     string `json:"email"`
+				Turnstile string `json:"turnstile"`
+			}
+			if !localPost(w, r, *origin, &body) {
+				return
+			}
+			req := map[string]any{"userAttributes": map[string]string{"email": body.Email}}
+			if body.Turnstile != "" {
+				req["validationData"] = map[string]string{triggers.TurnstileField: body.Turnstile}
+			}
+			ev, _ := json.Marshal(map[string]any{
+				"triggerSource": source, "userName": localUser(body.Email), "request": req, "response": map[string]any{},
+			})
+			if _, err := signups.Handle(r.Context(), ev); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+
+	// POST /local/end-login-lock moves a running sign-in lock's end into the past, the local
+	// stand-in for backdating lockout.lockedUntil on the dev table (TLP-005 AC4).
+	http.HandleFunc("/local/end-login-lock", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Email string `json:"email"`
+		}
+		if !localPost(w, r, *origin, &body) {
+			return
+		}
+		mem.SetLoginLockedUntil(localUser(body.Email), time.Now().UTC().Add(-time.Second).Format(time.RFC3339))
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", *origin)
 		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-local-user")
@@ -153,4 +198,33 @@ func main() {
 
 	log.Printf("local API on http://%s (in-memory, no auth checks)", *addr)
 	log.Fatal(http.ListenAndServe(*addr, nil))
+}
+
+// localPost answers CORS for a /local/ helper and decodes its JSON body, which must name an
+// email. It reports whether the handler goes on.
+func localPost(w http.ResponseWriter, r *http.Request, origin string, body any) bool {
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Allow-Headers", "content-type")
+	w.Header().Set("Access-Control-Allow-Methods", "POST")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return false
+	}
+	raw, _ := io.ReadAll(r.Body)
+	var email struct {
+		Email string `json:"email"`
+	}
+	if r.Method != http.MethodPost || json.Unmarshal(raw, &email) != nil || email.Email == "" || json.Unmarshal(raw, body) != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// testKeyCheck stands in for Cloudflare: it passes only the token the Turnstile test site
+// keys produce, so the offline portal's widget (with a test key) passes the check.
+type testKeyCheck struct{}
+
+func (testKeyCheck) Verify(_ context.Context, token string) (bool, error) {
+	return token == "XXXX.DUMMY.TOKEN.XXXX", nil
 }
