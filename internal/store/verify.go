@@ -197,6 +197,7 @@ func (m *Memory) DeleteAccount(_ context.Context, userID, emailHash string) erro
 	delete(m.profiles, userID)
 	delete(m.items, userID)
 	delete(m.logins, userID)
+	delete(m.gone, userID)
 	// The email's records go only while no other account owns the email: a replacement
 	// sign-up keeps its own.
 	owned := true
