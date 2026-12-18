@@ -114,6 +114,14 @@ func TestReplaceRecoveryKey(t *testing.T) {
 		t.Fatalf("changed by a refused call: %+v", p)
 	}
 
+	// A fresh token without an email claim cannot skip the change email.
+	if s, res := call(t, h, "PUT /profile/recovery-key", body, nil, map[string]string{"sub": userA, "auth_time": strconv.FormatInt(fixedNow.Unix(), 10)}); s != http.StatusBadRequest || res["error"] != "id_token_required" {
+		t.Errorf("no email: %d %v", s, res)
+	}
+	if p, _ := h.Store.GetProfile(context.Background(), userA); p.Slots.Recovery != slot {
+		t.Fatalf("changed without an email claim: %+v", p)
+	}
+
 	// Bad bodies.
 	for _, bad := range []string{`{}`, `{"recoverySlot":"plain","verifier":"` + newVerifier + `"}`, `{"recoverySlot":"` + newSlot + `","verifier":"short"}`, `{"recoverySlot":"` + newSlot + `","verifier":"` + newVerifier + `","extra":1}`} {
 		if s, _ := call(t, h, "PUT /profile/recovery-key", bad, nil, claimsAt(60)); s != http.StatusBadRequest {

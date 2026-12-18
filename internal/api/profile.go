@@ -151,12 +151,19 @@ type recoveryKeyBody struct {
 // replaceRecoveryKey stores a new recovery key (TLP-040, TPASS-230). The ID token must come
 // from a sign-in with MFA in the last 5 minutes (auth_time), or 403 reauth_required. One write
 // replaces the slot and the verifier hash, so the old words stop working at once, and clears
-// the confirmation: the vault routes wait until the new words are checked. An email says the
-// key changed.
+// the confirmation: the vault routes wait until the new words are checked. An email to the
+// token's address says the key changed; a token without an email claim gets 400
+// id_token_required.
 func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user string) response {
 	authTime, err := strconv.ParseInt(claim(req, "auth_time"), 10, 64)
 	if err != nil || h.Now().Sub(time.Unix(authTime, 0)) > reauthWindow {
 		return errorResponse(http.StatusForbidden, "reauth_required")
+	}
+	// The change email goes to the ID token's address, so a token without one is refused
+	// before anything changes.
+	email := claim(req, "email")
+	if email == "" {
+		return errorResponse(http.StatusBadRequest, "id_token_required")
 	}
 	var body recoveryKeyBody
 	if !decode(req, &body) || !envelope.MatchString(body.RecoverySlot) || !verifier.MatchString(body.Verifier) {
@@ -170,7 +177,7 @@ func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user stri
 	if err != nil {
 		return internal(err)
 	}
-	if email := claim(req, "email"); email != "" && h.Mail != nil {
+	if h.Mail != nil {
 		// The key is already replaced; a failed email is logged, not reported as a failed change.
 		if merr := h.Mail.Send(ctx, email, recoveryChangedSubject, recoveryChangedText); merr != nil {
 			slog.Error("recovery key email failed", "err", merr)
