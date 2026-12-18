@@ -387,7 +387,7 @@ func TestCreateItemRules(t *testing.T) {
 	h := newVerifiedHandler(t)
 	valid := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"medium","lastChangedAt":"2026-12-09T10:00:00Z"}`
 	s, body := call(t, h, "POST /items", valid, nil, userClaims)
-	if s != http.StatusCreated || body["version"] != 1.0 || body["updatedAt"] != "2026-12-09T12:00:00Z" {
+	if s != http.StatusCreated || body["version"] != 1.0 || body["updatedAt"] != "2026-12-09T12:00:00.000000Z" {
 		t.Fatalf("create: %d %v", s, body)
 	}
 	if s, _ := call(t, h, "POST /items", valid, nil, userClaims); s != http.StatusConflict {
@@ -437,7 +437,7 @@ func TestUpdateItemRules(t *testing.T) {
 	}
 	// A matching version saves and sets version and updatedAt.
 	s, body := call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims)
-	if s != http.StatusOK || body["version"] != 2.0 || body["updatedAt"] != "2026-12-09T12:00:00Z" {
+	if s != http.StatusOK || body["version"] != 2.0 || body["updatedAt"] != "2026-12-09T12:00:00.000000Z" {
 		t.Fatalf("update: %d %v", s, body)
 	}
 }

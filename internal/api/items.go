@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -41,6 +42,9 @@ const pageSize = 500
 // listItems returns one page of the caller's items. nextToken is opaque to the client
 // (base64url of the last item id); it is present while more items remain.
 func (h *Handler) listItems(ctx context.Context, req request, user string) response {
+	if _, ok := req.QueryStringParameters["since"]; ok {
+		return h.listItemsSince(ctx, req, user)
+	}
 	after := ""
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(token)
@@ -62,6 +66,109 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 		body["nextToken"] = base64.RawURLEncoding.EncodeToString([]byte(next))
 	}
 	return jsonResponse(http.StatusOK, body)
+}
+
+// sincePageSize caps the records one sync page reads: 100 entries of at most 16 KB stay well
+// under Lambda's 6 MB response limit.
+const sincePageSize = 100
+
+// itemWriteTimeout bounds an entry write, retries included, from the moment it is stamped: a
+// write that has not finished by then is abandoned and answered 500, so the browser saves
+// again with a new stamp.
+const itemWriteTimeout = time.Second
+
+// syncSettle is how far behind the server clock a sync cursor stays. A save stamps updatedAt
+// before its write lands, so one stamped a moment before a poll can land after it. Every write
+// lands within itemWriteTimeout of its stamp or not at all, so a cursor no later than
+// now - syncSettle still finds it on the next poll; the rest of the margin covers DynamoDB
+// finishing a request sent just before the deadline and clock differences between Lambdas.
+// A poll more than syncSettle after the last save reads nothing (TPASS-212 AC3).
+const syncSettle = 5 * time.Second
+
+// writeEntry runs an entry write under itemWriteTimeout.
+func writeEntry[T any](ctx context.Context, write func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, itemWriteTimeout)
+	defer cancel()
+	return write(ctx)
+}
+
+// listItemsSince answers GET /items?since=<cursor> for sync (TLP-033): the entries changed
+// strictly after since, Trash included, oldest change first. While more remain the answer has
+// nextToken, and the client asks again with the same since; the last page has cursor, the
+// since for the next poll. since is a cursor or updatedAt from the server, never the device
+// clock. An entry saved within syncSettle of a poll can come again on the next poll; clients
+// merge by version.
+func (h *Handler) listItemsSince(ctx context.Context, req request, user string) response {
+	raw := req.QueryStringParameters["since"]
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return errorResponse(http.StatusBadRequest, "invalid_since")
+	}
+	since := t.UTC().Format(store.TimeLayout)
+	var tok sinceToken
+	if token := req.QueryStringParameters["nextToken"]; token != "" {
+		b, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || json.Unmarshal(b, &tok) != nil || tok.UpdatedAt == "" || tok.Watermark == "" {
+			return errorResponse(http.StatusBadRequest, "invalid_token")
+		}
+	} else {
+		// Set once, before the first page is read, and carried through the pages: a save that
+		// lands while later pages are read can sort before their position, so the final cursor
+		// must not pass what was safe when the reading began.
+		tok.Watermark = h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
+	}
+	var after *store.SincePos
+	if tok.UpdatedAt != "" {
+		after = &tok.SincePos
+	}
+	items, next, err := h.Store.ListItemsSince(ctx, user, since, after, sincePageSize)
+	if err != nil {
+		return internal(err)
+	}
+	body := map[string]any{"items": items}
+	if next != nil {
+		b, _ := json.Marshal(sinceToken{SincePos: *next, Watermark: tok.Watermark})
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString(b)
+		return jsonResponse(http.StatusOK, body)
+	}
+	// The newest change seen over all pages: this page is in updatedAt order and starts after
+	// the page token.
+	// Compared and returned in TimeLayout: a whole-second updatedAt from before it becomes the
+	// same time in TimeLayout, which the next poll's ranges treat by time.
+	seen := since
+	if after != nil {
+		seen = asLayout(after.UpdatedAt, seen)
+	}
+	if n := len(items); n > 0 {
+		if u := asLayout(items[n-1].UpdatedAt, seen); u > seen {
+			seen = u
+		}
+	}
+	cursor := tok.Watermark
+	if seen < cursor {
+		cursor = seen
+	}
+	if cursor < since {
+		cursor = since
+	}
+	body["cursor"] = cursor
+	return jsonResponse(http.StatusOK, body)
+}
+
+// asLayout is an updatedAt in store.TimeLayout, or fallback if it does not parse.
+func asLayout(u, fallback string) string {
+	t, err := time.Parse(time.RFC3339Nano, u)
+	if err != nil {
+		return fallback
+	}
+	return t.UTC().Format(store.TimeLayout)
+}
+
+// sinceToken is a sync page token: where the last page stopped, and the watermark set before
+// the first page.
+type sinceToken struct {
+	store.SincePos
+	Watermark string `json:"w"`
 }
 
 // requireVerified refuses entry writes until the email is verified (TLP-002 guard,
@@ -129,9 +236,11 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 	}
 	it := store.Item{
 		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
-		Version: 1, UpdatedAt: h.now(),
+		Version: 1, UpdatedAt: h.stamp(),
 	}
-	err := h.Store.CreateItem(ctx, user, it)
+	_, err := writeEntry(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, h.Store.CreateItem(ctx, user, it)
+	})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "item_exists")
 	}
@@ -144,8 +253,10 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 // save writes it as the next version after `from`, or answers 409 with the stored copy (TLP-028).
 func (h *Handler) save(ctx context.Context, user string, it store.Item, from int) response {
 	it.Version = from + 1
-	it.UpdatedAt = h.now()
-	saved, err := h.Store.UpdateItem(ctx, user, it)
+	it.UpdatedAt = h.stamp()
+	saved, err := writeEntry(ctx, func(ctx context.Context) (store.Item, error) {
+		return h.Store.UpdateItem(ctx, user, it)
+	})
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		return jsonResponse(http.StatusConflict, map[string]any{"error": "version_conflict", "item": saved})
@@ -221,7 +332,7 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 	if res := h.requireVerified(ctx, user); res != nil {
 		return *res
 	}
-	err := h.Store.DeleteItem(ctx, user, id)
+	err := h.deleteEntry(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_in_trash")
 	}
@@ -229,6 +340,16 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+// deleteEntry deletes an entry in Trash for good. The record it leaves for sync is stamped
+// now and written under the same deadline as saves, so it cannot land behind a sync cursor.
+func (h *Handler) deleteEntry(ctx context.Context, user, id string) error {
+	at := h.stamp()
+	_, err := writeEntry(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, h.Store.DeleteItem(ctx, user, id, at)
+	})
+	return err
 }
 
 func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) response {
@@ -243,7 +364,7 @@ func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) respon
 		if it.DeletedAt == "" {
 			continue
 		}
-		if err := h.Store.DeleteItem(ctx, user, it.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if err := h.deleteEntry(ctx, user, it.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return internal(err)
 		}
 	}

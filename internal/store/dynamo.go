@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,7 +34,13 @@ const (
 	preloginSK    = "PRELOGIN"
 	itemPrefix    = "ITEM#"
 	sessionPrefix = "SESSION#"
+	// gonePrefix keys the record a permanent delete leaves for sync (TLP-033).
+	gonePrefix = "GONE#"
 )
+
+// GoneTTL is how long the record of a permanent delete is kept. A session that has not
+// polled for that long loads the full list on its next unlock anyway.
+const GoneTTL = 30 * 24 * time.Hour
 
 func userPK(userID string) string     { return "USER#" + userID }
 func emailPK(emailHash string) string { return "EMAIL#" + emailHash }
@@ -314,6 +321,88 @@ func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit 
 	return out, next, nil
 }
 
+// ListItemsSince queries LSI1 (sort key updatedAt) in the user's partition for updatedAt
+// strictly after since (sinceRangesFor), so a quiet poll reads no item at all (TPASS-212 AC3). Only ITEM# records
+// and the GONE# records of permanent deletes are kept (as Gone items); other records of the
+// user that carry an updatedAt are filtered out. limit caps the
+// records read per page, which keeps a response under Lambda's 6 MB.
+func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) ([]Item, *SincePos, error) {
+	r, err := sinceRangesFor(since)
+	if err != nil {
+		return nil, nil, err
+	}
+	pk := userPK(userID)
+	out := []Item{}
+	// Which range to read, and where in it: a position up to r.hi is in the same-second range;
+	// one with no SK starts the later range.
+	inFirst := r.first && (after == nil || after.UpdatedAt <= r.hi)
+	for {
+		in := &dynamodb.QueryInput{
+			TableName:        &d.Table,
+			IndexName:        aws.String("LSI1"),
+			FilterExpression: aws.String("begins_with(SK, :sk) OR begins_with(SK, :gone)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":pk":   &types.AttributeValueMemberS{Value: pk},
+				":sk":   &types.AttributeValueMemberS{Value: itemPrefix},
+				":gone": &types.AttributeValueMemberS{Value: gonePrefix},
+			},
+			ConsistentRead: aws.Bool(true),
+			Limit:          aws.Int32(int32(limit - len(out))),
+		}
+		if inFirst {
+			in.KeyConditionExpression = aws.String("PK = :pk AND updatedAt BETWEEN :lo AND :hi")
+			in.ExpressionAttributeValues[":lo"] = &types.AttributeValueMemberS{Value: r.lo}
+			in.ExpressionAttributeValues[":hi"] = &types.AttributeValueMemberS{Value: r.hi}
+		} else {
+			in.KeyConditionExpression = aws.String("PK = :pk AND updatedAt > :later")
+			in.ExpressionAttributeValues[":later"] = &types.AttributeValueMemberS{Value: r.later}
+		}
+		if after != nil && after.SK != "" {
+			// The partition comes from the caller, never from the token.
+			in.ExclusiveStartKey = map[string]types.AttributeValue{
+				"PK":        &types.AttributeValueMemberS{Value: pk},
+				"SK":        &types.AttributeValueMemberS{Value: after.SK},
+				"updatedAt": &types.AttributeValueMemberS{Value: after.UpdatedAt},
+			}
+		}
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, av := range res.Items {
+			if sk, _ := av["SK"].(*types.AttributeValueMemberS); sk != nil && strings.HasPrefix(sk.Value, gonePrefix) {
+				u, _ := av["updatedAt"].(*types.AttributeValueMemberS)
+				if u == nil {
+					return nil, nil, errors.New("GONE record without updatedAt")
+				}
+				out = append(out, Item{ID: strings.TrimPrefix(sk.Value, gonePrefix), UpdatedAt: u.Value, Gone: true})
+				continue
+			}
+			it, err := itemFrom(av)
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, it)
+		}
+		if len(res.LastEvaluatedKey) > 0 {
+			sk, _ := res.LastEvaluatedKey["SK"].(*types.AttributeValueMemberS)
+			u, _ := res.LastEvaluatedKey["updatedAt"].(*types.AttributeValueMemberS)
+			if sk == nil || u == nil {
+				return nil, nil, errors.New("LSI1 page key without SK or updatedAt")
+			}
+			return out, &SincePos{UpdatedAt: u.Value, SK: sk.Value}, nil
+		}
+		if !inFirst {
+			return out, nil, nil
+		}
+		// The same-second range is done: go on to the later range.
+		inFirst, after = false, nil
+		if len(out) >= limit {
+			return out, &SincePos{UpdatedAt: r.later}, nil
+		}
+	}
+}
+
 func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {
 	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: &d.Table, Key: key(userPK(userID), itemPrefix+itemID), ConsistentRead: aws.Bool(true),
@@ -382,11 +471,26 @@ func (d *Dynamo) UpdateItem(ctx context.Context, userID string, it Item) (Item, 
 	return it, nil
 }
 
-func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID string) error {
-	_, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName:           &d.Table,
-		Key:                 key(userPK(userID), itemPrefix+itemID),
-		ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID, at string) error {
+	stamp, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Delete: &types.Delete{
+				TableName:           &d.Table,
+				Key:                 key(userPK(userID), itemPrefix+itemID),
+				ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+			}},
+			{Put: &types.Put{
+				TableName: &d.Table,
+				Item: withKey(map[string]types.AttributeValue{
+					"updatedAt": &types.AttributeValueMemberS{Value: at},
+					"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(stamp.Add(GoneTTL).Unix(), 10)},
+				}, userPK(userID), gonePrefix+itemID),
+			}},
+		},
 	})
 	if isConditionFailed(err) {
 		return ErrNotFound
@@ -417,6 +521,42 @@ func (d *Dynamo) GetSession(ctx context.Context, userID, sessionID string) (Sess
 	}
 	s.ID = sessionID
 	return s, nil
+}
+
+// ListSessions queries the user's partition for SK begins_with SESSION#, so it can only
+// return the caller's own sessions.
+func (d *Dynamo) ListSessions(ctx context.Context, userID string) ([]Session, error) {
+	out := []Session{}
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		// Strongly consistent, so a session ended a moment ago never shows up again.
+		ConsistentRead: aws.Bool(true),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+			":sk": &types.AttributeValueMemberS{Value: sessionPrefix},
+		},
+	}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			var s Session
+			if err := attributevalue.UnmarshalMap(av, &s); err != nil {
+				return nil, err
+			}
+			if sk, ok := av["SK"].(*types.AttributeValueMemberS); ok {
+				s.ID = strings.TrimPrefix(sk.Value, sessionPrefix)
+			}
+			out = append(out, s)
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
 }
 
 func (d *Dynamo) TouchSession(ctx context.Context, userID, sessionID, at string) error {
