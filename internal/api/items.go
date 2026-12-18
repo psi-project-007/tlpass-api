@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -41,8 +42,8 @@ const pageSize = 500
 // listItems returns one page of the caller's items. nextToken is opaque to the client
 // (base64url of the last item id); it is present while more items remain.
 func (h *Handler) listItems(ctx context.Context, req request, user string) response {
-	if since, ok := req.QueryStringParameters["since"]; ok {
-		return h.listItemsSince(ctx, since, user)
+	if _, ok := req.QueryStringParameters["since"]; ok {
+		return h.listItemsSince(ctx, req, user)
 	}
 	after := ""
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
@@ -67,19 +68,64 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 	return jsonResponse(http.StatusOK, body)
 }
 
-// listItemsSince answers GET /items?since=<updatedAt> for sync (TLP-033): the entries changed
-// at or after that second, Trash included. since is a server updatedAt the browser saw before,
-// never the device clock.
-func (h *Handler) listItemsSince(ctx context.Context, since, user string) response {
-	t, err := time.Parse(time.RFC3339, since)
+// sincePageSize caps the records one sync page reads: 100 entries of at most 16 KB stay well
+// under Lambda's 6 MB response limit.
+const sincePageSize = 100
+
+// syncSettle is how far behind the server clock a sync cursor stays. A save stamps updatedAt
+// before its write lands, so one stamped a moment before a poll can land after it; a cursor no
+// later than now - syncSettle still finds it on the next poll. A poll more than syncSettle after
+// the last save reads nothing (TPASS-212 AC3).
+const syncSettle = 2 * time.Second
+
+// listItemsSince answers GET /items?since=<cursor> for sync (TLP-033): the entries changed
+// strictly after since, Trash included, oldest change first. While more remain the answer has
+// nextToken, and the client asks again with the same since; the last page has cursor, the
+// since for the next poll. since is a cursor or updatedAt from the server, never the device
+// clock. An entry saved within syncSettle of a poll can come again on the next poll; clients
+// merge by version.
+func (h *Handler) listItemsSince(ctx context.Context, req request, user string) response {
+	t, err := time.Parse(time.RFC3339Nano, req.QueryStringParameters["since"])
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, "invalid_since")
 	}
-	items, err := h.Store.ListItemsSince(ctx, user, t.UTC().Format(time.RFC3339))
+	since := t.UTC().Format(store.TimeLayout)
+	var after *store.SincePos
+	if token := req.QueryStringParameters["nextToken"]; token != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(token)
+		after = &store.SincePos{}
+		if err != nil || json.Unmarshal(raw, after) != nil || after.UpdatedAt <= since || after.SK == "" {
+			return errorResponse(http.StatusBadRequest, "invalid_token")
+		}
+	}
+	items, next, err := h.Store.ListItemsSince(ctx, user, since, after, sincePageSize)
 	if err != nil {
 		return internal(err)
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"items": items})
+	body := map[string]any{"items": items}
+	if next != nil {
+		raw, _ := json.Marshal(next)
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString(raw)
+		return jsonResponse(http.StatusOK, body)
+	}
+	// The newest change seen over all pages: this page is in updatedAt order and starts after
+	// the page token.
+	seen := since
+	if after != nil {
+		seen = after.UpdatedAt
+	}
+	if n := len(items); n > 0 && items[n-1].UpdatedAt > seen {
+		seen = items[n-1].UpdatedAt
+	}
+	cursor := h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
+	if seen < cursor {
+		cursor = seen
+	}
+	if cursor < since {
+		cursor = since
+	}
+	body["cursor"] = cursor
+	return jsonResponse(http.StatusOK, body)
 }
 
 // requireVerified refuses entry writes until the email is verified (TLP-002 guard,
@@ -108,7 +154,7 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 	}
 	it := store.Item{
 		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
-		Version: 1, UpdatedAt: h.now(),
+		Version: 1, UpdatedAt: h.stamp(),
 	}
 	err := h.Store.CreateItem(ctx, user, it)
 	if errors.Is(err, store.ErrExists) {
@@ -123,7 +169,7 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 // save writes it as the next version after `from`, or answers 409 with the stored copy (TLP-028).
 func (h *Handler) save(ctx context.Context, user string, it store.Item, from int) response {
 	it.Version = from + 1
-	it.UpdatedAt = h.now()
+	it.UpdatedAt = h.stamp()
 	saved, err := h.Store.UpdateItem(ctx, user, it)
 	switch {
 	case errors.Is(err, store.ErrConflict):

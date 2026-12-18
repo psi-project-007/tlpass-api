@@ -80,6 +80,17 @@ type Session struct {
 }
 
 // Store is what the API handlers need. The DynamoDB implementation is Dynamo; tests use Memory.
+// TimeLayout is the layout of an item's updatedAt: UTC with microseconds and a fixed width,
+// so two saves in the same second differ and string order is time order (TPASS-212).
+const TimeLayout = "2006-01-02T15:04:05.000000Z"
+
+// SincePos is where a ListItemsSince page stopped: the updatedAt and sort key of its last
+// record read.
+type SincePos struct {
+	UpdatedAt string `json:"u"`
+	SK        string `json:"k"`
+}
+
 type Store interface {
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
 	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
@@ -101,10 +112,11 @@ type Store interface {
 	// ListItemsPage returns up to limit items after the item id `after` ("" for the first page),
 	// in id order, and the id to continue after ("" on the last page).
 	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
-	// ListItemsSince returns the items, Trash included, whose updatedAt is at or after since
-	// (RFC 3339, seconds), for sync (TLP-033). The boundary second is included so a write in the
-	// same second as the last one seen is never missed; callers merge by version.
-	ListItemsSince(ctx context.Context, userID, since string) ([]Item, error)
+	// ListItemsSince returns up to limit items, Trash included, whose updatedAt is strictly
+	// after since, oldest change first, for sync (TLP-033). after continues a page (nil for
+	// the first); next is nil on the last page. Times compare as strings, so since must use the
+	// same layout as updatedAt (TimeLayout).
+	ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) (items []Item, next *SincePos, err error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
