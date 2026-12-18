@@ -1,0 +1,271 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"testing"
+
+	"github.com/psi-project-007/tlpass-api/internal/session"
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// TPASS-145 tests. Fake data only.
+
+const (
+	oldSlot  = "v1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	newSlot2 = "v1.MMMMMMMMMMMMMMMM.MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+	oldHash  = "OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO"
+	newHash  = "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+	kdfJSON  = `{"type":"argon2id","memory":64,"iterations":3,"parallelism":4}`
+)
+
+// fakeCognito records the passwords set and fails the calls listed in fail (1-based).
+type fakeCognito struct {
+	set  []string
+	fail map[int]bool
+}
+
+func (f *fakeCognito) SetPassword(_ context.Context, _, hash string) error {
+	f.set = append(f.set, hash)
+	if f.fail[len(f.set)] {
+		return errors.New("cognito unavailable")
+	}
+	return nil
+}
+
+// masterHandler has userA with a set-up vault (master slot oldSlot), one entry, this
+// sign-in's session and two other sessions.
+func masterHandler(t *testing.T) (*Handler, *fakeCognito) {
+	t.Helper()
+	ctx := context.Background()
+	h := newHandler()
+	h.TestInbox, h.FaultSwitch = true, true
+	cognito := &fakeCognito{fail: map[int]bool{}}
+	h.Passwords = cognito
+	hash := store.EmailHash("mp@example.test")
+	if err := h.Store.CreateSignup(ctx, userA, hash, "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.VerifyEmail(ctx, userA, "h", 5, "2026-12-09T09:30:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	p := store.Profile{KDF: store.DefaultKDF, Slots: store.Slots{Master: oldSlot, Recovery: oldSlot},
+		RecoveryVerifierHash: "r", Settings: store.DefaultSettings, CreatedAt: "2026-12-09T09:00:00Z"}
+	if err := h.Store.CreateProfile(ctx, userA, hash, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.ConfirmRecovery(ctx, userA, "2026-12-09T09:05:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"jti-here", "jti-phone", "jti-laptop"} {
+		if err := h.Store.CreateSession(ctx, userA, session.New(id, "test", "", h.Now())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, res := call(t, h, "POST /items", `{"id":"`+itemID1+`","data":"`+blob+`","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, masterClaims(0)); s != http.StatusCreated {
+		t.Fatalf("seed entry: %d %v", s, res)
+	}
+	return h, cognito
+}
+
+func masterClaims(secondsAgo int64) map[string]string {
+	return map[string]string{"sub": userA, "email": "mp@example.test", "origin_jti": "jti-here",
+		"auth_time": strconv.FormatInt(fixedNow.Unix()-secondsAgo, 10)}
+}
+
+func masterBody(fault string) string {
+	b := `{"kdf":` + kdfJSON + `,"masterSlot":"` + newSlot2 + `","authHash":"` + newHash + `","oldAuthHash":"` + oldHash + `"`
+	if fault != "" {
+		b += `,"fault":"` + fault + `"`
+	}
+	return b + `}`
+}
+
+func profileOf(t *testing.T, h *Handler) store.Profile {
+	t.Helper()
+	p, err := h.Store.GetProfile(context.Background(), userA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func liveSessions(t *testing.T, h *Handler) []string {
+	t.Helper()
+	all, err := h.Store.ListSessions(context.Background(), userA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, s := range all {
+		ids = append(ids, s.ID)
+	}
+	return ids
+}
+
+func notes(t *testing.T, h *Handler) []string {
+	t.Helper()
+	n, err := h.Store.GetTestNotes(context.Background(), "mp@example.test", h.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// AC1: a sign-in older than 5 minutes (or none) is refused and nothing changes.
+func TestMasterPasswordNeedsARecentSignIn(t *testing.T) {
+	h, cognito := masterHandler(t)
+	for name, claims := range map[string]map[string]string{
+		"6 minutes ago": masterClaims(6 * 60),
+		"no auth_time":  {"sub": userA, "email": "mp@example.test", "origin_jti": "jti-here"},
+	} {
+		if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, claims); s != http.StatusForbidden || res["error"] != "reauth_required" {
+			t.Errorf("%s: %d %v", name, s, res)
+		}
+	}
+	if s, _ := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(4*60)); s != http.StatusOK {
+		t.Errorf("4 minutes ago: %d", s)
+	}
+	if len(cognito.set) != 1 {
+		t.Errorf("refused changes reached Cognito: %v", cognito.set)
+	}
+}
+
+func TestMasterPasswordRefusesBadBodies(t *testing.T) {
+	h, cognito := masterHandler(t)
+	bad := map[string]string{
+		"empty":         `{}`,
+		"bad slot":      `{"kdf":` + kdfJSON + `,"masterSlot":"x","authHash":"` + newHash + `","oldAuthHash":"` + oldHash + `"}`,
+		"same hash":     `{"kdf":` + kdfJSON + `,"masterSlot":"` + newSlot2 + `","authHash":"` + oldHash + `","oldAuthHash":"` + oldHash + `"}`,
+		"unknown fault": masterBody("before-cognito"),
+		"extra field":   `{"kdf":` + kdfJSON + `,"masterSlot":"` + newSlot2 + `","authHash":"` + newHash + `","oldAuthHash":"` + oldHash + `","x":1}`,
+	}
+	for name, body := range bad {
+		if s, res := call(t, h, "PUT /profile/master-password", body, nil, masterClaims(0)); s != http.StatusBadRequest || res["error"] != "invalid_master_password" {
+			t.Errorf("%s: %d %v", name, s, res)
+		}
+	}
+	stronger := `{"kdf":{"type":"argon2id","memory":64,"iterations":4,"parallelism":4},"masterSlot":"` + newSlot2 + `","authHash":"` + newHash + `","oldAuthHash":"` + oldHash + `"}`
+	if s, res := call(t, h, "PUT /profile/master-password", stronger, nil, masterClaims(0)); s != http.StatusBadRequest || res["error"] != "invalid_kdf" {
+		t.Errorf("other kdf: %d %v", s, res)
+	}
+	// The fault switch is off outside dev and local runs.
+	h.FaultSwitch = false
+	if s, _ := call(t, h, "PUT /profile/master-password", masterBody(FaultAfterCognito), nil, masterClaims(0)); s != http.StatusBadRequest {
+		t.Errorf("fault with the switch off: %d", s)
+	}
+	if len(cognito.set) != 0 || profileOf(t, h).Slots.Master != oldSlot {
+		t.Fatalf("a refused change changed something: %v", cognito.set)
+	}
+}
+
+// AC2, AC3 (story AC3, AC4, AC5): the new slot replaces the master slot only after Cognito has
+// the new Auth Hash; entries are untouched; other sessions end; the user is told.
+func TestMasterPasswordChange(t *testing.T) {
+	h, cognito := masterHandler(t)
+	_, before := call(t, h, "GET /items", "", nil, masterClaims(0))
+	s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0))
+	if s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("change: %d %v", s, res)
+	}
+	if _, pending := res["slots"].(map[string]any)["masterPending"]; pending {
+		t.Errorf("pending slot shown after a full change: %v", res)
+	}
+	p := profileOf(t, h)
+	if p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" || p.Slots.Recovery != oldSlot {
+		t.Errorf("profile %+v", p)
+	}
+	if len(cognito.set) != 1 || cognito.set[0] != newHash {
+		t.Errorf("cognito %v", cognito.set)
+	}
+	if ids := liveSessions(t, h); len(ids) != 1 || ids[0] != "jti-here" {
+		t.Errorf("sessions left %v", ids)
+	}
+	other := masterClaims(0)
+	other["origin_jti"] = "jti-phone"
+	if s, res := call(t, h, "GET /items", "", nil, other); s != http.StatusUnauthorized {
+		t.Errorf("other session still works: %d %v", s, res)
+	}
+	if _, after := call(t, h, "GET /items", "", nil, masterClaims(0)); after["items"].([]any)[0].(map[string]any)["data"] != before["items"].([]any)[0].(map[string]any)["data"] {
+		t.Errorf("entry changed: %v -> %v", before, after)
+	}
+	if n := notes(t, h); len(n) != 1 || n[0] != masterChangedSubject {
+		t.Errorf("notes %v", n)
+	}
+}
+
+// Sub-task AC2: Cognito refuses the new password: nothing changes.
+func TestMasterPasswordCognitoFailureChangesNothing(t *testing.T) {
+	h, cognito := masterHandler(t)
+	cognito.fail[1] = true
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusInternalServerError || res["error"] != "change_failed" {
+		t.Fatalf("%d %v", s, res)
+	}
+	p := profileOf(t, h)
+	if p.Slots.Master != oldSlot || p.Slots.MasterPending != "" {
+		t.Errorf("profile %+v", p)
+	}
+	if len(liveSessions(t, h)) != 3 || len(notes(t, h)) != 0 {
+		t.Error("sessions ended or email sent after a failed change")
+	}
+}
+
+// Story AC6: a failure after the Cognito step (the dev fault switch) sets Cognito back to the
+// old Auth Hash, so the old password still logs in and opens the old slot.
+func TestMasterPasswordFailureAfterCognitoRollsBack(t *testing.T) {
+	h, cognito := masterHandler(t)
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(FaultAfterCognito), nil, masterClaims(0)); s != http.StatusInternalServerError || res["error"] != "change_failed" {
+		t.Fatalf("%d %v", s, res)
+	}
+	if len(cognito.set) != 2 || cognito.set[0] != newHash || cognito.set[1] != oldHash {
+		t.Errorf("cognito %v", cognito.set)
+	}
+	p := profileOf(t, h)
+	if p.Slots.Master != oldSlot || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" {
+		t.Errorf("profile %+v", p)
+	}
+	if len(liveSessions(t, h)) != 3 || len(notes(t, h)) != 0 {
+		t.Error("sessions ended or email sent after a failed change")
+	}
+}
+
+// Sub-task AC2 and its note: when the rollback fails too, Cognito keeps the new Auth Hash and
+// the marked pending slot is shown, so a login with the new password unwraps and promotes it.
+func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
+	h, cognito := masterHandler(t)
+	cognito.fail[2] = true
+	if s, _ := call(t, h, "PUT /profile/master-password", masterBody(FaultAfterCognito), nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("change: %d", s)
+	}
+	s, res := call(t, h, "GET /profile", "", nil, masterClaims(0))
+	slots := res["slots"].(map[string]any)
+	if s != http.StatusOK || slots["master"] != oldSlot || slots["masterPending"] != newSlot2 {
+		t.Fatalf("profile: %d %v", s, res)
+	}
+	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(3600)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("promote: %d %v", s, res)
+	}
+	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "nothing_pending" {
+		t.Errorf("second promote: %d %v", s, res)
+	}
+}
+
+// A pending slot Cognito was never given (the change stopped before or at the Cognito step)
+// is not shown and cannot be promoted.
+func TestUnmarkedPendingSlotIsNeverPromoted(t *testing.T) {
+	h, _ := masterHandler(t)
+	if err := h.Store.SetPendingMaster(context.Background(), userA, newSlot2); err != nil {
+		t.Fatal(err)
+	}
+	if _, res := call(t, h, "GET /profile", "", nil, masterClaims(0)); res["slots"].(map[string]any)["masterPending"] != nil {
+		t.Errorf("unmarked pending slot shown: %v", res)
+	}
+	if s, _ := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusConflict {
+		t.Errorf("promote: %d", s)
+	}
+	if profileOf(t, h).Slots.Master != oldSlot {
+		t.Error("master slot changed")
+	}
+}

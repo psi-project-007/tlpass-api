@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
@@ -166,5 +167,15 @@ func main() {
 	})
 
 	log.Printf("local API on http://%s (in-memory, no auth checks)", *addr)
+	// The offline portal keeps its fake Cognito passwords in the browser and updates them after
+	// a master password change (TLP-007); here every change is accepted, and a .test address
+	// may ask for the failure after the Cognito step (TPASS-147).
+	h.Passwords, h.FaultSwitch = localPasswords{}, true
+
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
+
+// localPasswords stands in for Cognito's AdminSetUserPassword.
+type localPasswords struct{}
+
+func (localPasswords) SetPassword(context.Context, string, string) error { return nil }
