@@ -114,7 +114,7 @@ func main() {
 
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", *origin)
-		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-local-user")
+		w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-local-user, x-local-session")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -134,11 +134,17 @@ func main() {
 			RouteKey: key, Body: string(body), PathParameters: params, QueryStringParameters: query, Headers: headers,
 		}
 		if email := r.Header.Get("X-Local-User"); email != "" {
-			// One fixed session per email stands in for Cognito's origin_jti.
+			// X-Local-Session stands in for Cognito's origin_jti: the portal's fake login sends a
+			// new one per sign-in, so the sessions list (TLP-009) sees each browser. Without it,
+			// one fixed session per email.
 			hash := api.EmailHash(email)
+			jti := "local-" + hash[32:48]
+			if sid := r.Header.Get("X-Local-Session"); sid != "" {
+				jti = "local-" + sid
+			}
 			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
-					Claims: map[string]string{"sub": localUser(email), "email": email, "origin_jti": "local-" + hash[32:48]},
+					Claims: map[string]string{"sub": localUser(email), "email": email, "origin_jti": jti},
 				},
 			}
 		}
