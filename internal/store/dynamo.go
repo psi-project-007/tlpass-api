@@ -294,6 +294,42 @@ func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit 
 	return out, next, nil
 }
 
+// ListItemsSince queries LSI1 (sort key updatedAt) in the user's partition, so a quiet poll
+// reads no item (TPASS-212). Only ITEM# records are kept; other records of the user that carry
+// an updatedAt are filtered out.
+func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string) ([]Item, error) {
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		IndexName:              aws.String("LSI1"),
+		KeyConditionExpression: aws.String("PK = :pk AND updatedAt >= :since"),
+		FilterExpression:       aws.String("begins_with(SK, :sk)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk":    &types.AttributeValueMemberS{Value: userPK(userID)},
+			":since": &types.AttributeValueMemberS{Value: since},
+			":sk":    &types.AttributeValueMemberS{Value: itemPrefix},
+		},
+		ConsistentRead: aws.Bool(true),
+	}
+	out := []Item{}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			it, err := itemFrom(av)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, it)
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+}
+
 func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {
 	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: &d.Table, Key: key(userPK(userID), itemPrefix+itemID), ConsistentRead: aws.Bool(true),

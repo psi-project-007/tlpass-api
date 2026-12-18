@@ -33,11 +33,19 @@ func stores(t *testing.T) map[string]Store {
 	}
 	_, err := db.CreateTable(context.Background(), &dynamodb.CreateTableInput{
 		TableName:            aws.String(table),
-		AttributeDefinitions: []types.AttributeDefinition{s("PK"), s("SK"), s("GSI1PK"), s("GSI1SK")},
+		AttributeDefinitions: []types.AttributeDefinition{s("PK"), s("SK"), s("GSI1PK"), s("GSI1SK"), s("updatedAt")},
 		KeySchema: []types.KeySchemaElement{
 			{AttributeName: aws.String("PK"), KeyType: types.KeyTypeHash},
 			{AttributeName: aws.String("SK"), KeyType: types.KeyTypeRange},
 		},
+		LocalSecondaryIndexes: []types.LocalSecondaryIndex{{
+			IndexName: aws.String("LSI1"),
+			KeySchema: []types.KeySchemaElement{
+				{AttributeName: aws.String("PK"), KeyType: types.KeyTypeHash},
+				{AttributeName: aws.String("updatedAt"), KeyType: types.KeyTypeRange},
+			},
+			Projection: &types.Projection{ProjectionType: types.ProjectionTypeAll},
+		}},
 		GlobalSecondaryIndexes: []types.GlobalSecondaryIndex{{
 			IndexName: aws.String("GSI1"),
 			KeySchema: []types.KeySchemaElement{
@@ -133,7 +141,7 @@ func TestStoreContract(t *testing.T) {
 			if !errors.Is(err, ErrConflict) || cur.Data != "d2" || cur.ID != "i1" {
 				t.Fatalf("conflict: %+v %v", cur, err)
 			}
-			if _, err := s.UpdateItem(ctx, "u1", Item{ID: "nope", Version: 2}); !errors.Is(err, ErrNotFound) {
+			if _, err := s.UpdateItem(ctx, "u1", Item{ID: "nope", Version: 2, UpdatedAt: "2026-12-09T12:00:00Z"}); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("update missing: %v", err)
 			}
 			if err := s.DeleteItem(ctx, "u1", "i1"); !errors.Is(err, ErrNotFound) {

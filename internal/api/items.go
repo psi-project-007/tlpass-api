@@ -41,6 +41,9 @@ const pageSize = 500
 // listItems returns one page of the caller's items. nextToken is opaque to the client
 // (base64url of the last item id); it is present while more items remain.
 func (h *Handler) listItems(ctx context.Context, req request, user string) response {
+	if since, ok := req.QueryStringParameters["since"]; ok {
+		return h.listItemsSince(ctx, since, user)
+	}
 	after := ""
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(token)
@@ -62,6 +65,21 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 		body["nextToken"] = base64.RawURLEncoding.EncodeToString([]byte(next))
 	}
 	return jsonResponse(http.StatusOK, body)
+}
+
+// listItemsSince answers GET /items?since=<updatedAt> for sync (TLP-033): the entries changed
+// at or after that second, Trash included. since is a server updatedAt the browser saw before,
+// never the device clock.
+func (h *Handler) listItemsSince(ctx context.Context, since, user string) response {
+	t, err := time.Parse(time.RFC3339, since)
+	if err != nil {
+		return errorResponse(http.StatusBadRequest, "invalid_since")
+	}
+	items, err := h.Store.ListItemsSince(ctx, user, t.UTC().Format(time.RFC3339))
+	if err != nil {
+		return internal(err)
+	}
+	return jsonResponse(http.StatusOK, map[string]any{"items": items})
 }
 
 // requireVerified refuses entry writes until the email is verified (TLP-002 guard,

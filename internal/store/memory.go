@@ -140,6 +140,17 @@ func (m *Memory) ListItemsPage(ctx context.Context, userID, after string, limit 
 	return out, "", nil
 }
 
+func (m *Memory) ListItemsSince(ctx context.Context, userID, since string) ([]Item, error) {
+	all, _ := m.ListItems(ctx, userID)
+	out := []Item{}
+	for _, it := range all {
+		if it.UpdatedAt >= since {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
 func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -101,6 +101,10 @@ type Store interface {
 	// ListItemsPage returns up to limit items after the item id `after` ("" for the first page),
 	// in id order, and the id to continue after ("" on the last page).
 	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
+	// ListItemsSince returns the items, Trash included, whose updatedAt is at or after since
+	// (RFC 3339, seconds), for sync (TLP-033). The boundary second is included so a write in the
+	// same second as the last one seen is never missed; callers merge by version.
+	ListItemsSince(ctx context.Context, userID, since string) ([]Item, error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
