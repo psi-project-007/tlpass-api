@@ -10,10 +10,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/psi-project-007/tlpass-api/internal/api"
 	"github.com/psi-project-007/tlpass-api/internal/cognito"
 	"github.com/psi-project-007/tlpass-api/internal/mail"
+	"github.com/psi-project-007/tlpass-api/internal/reset"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
@@ -37,5 +39,19 @@ func main() {
 	if pool := os.Getenv("USER_POOL_ID"); pool != "" {
 		h.Passwords = &cognito.Passwords{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool}
 	}
-	lambda.Start(h.Handle)
+	// SERVER_CLIENT_ID (the server-side app client) and RESET_SCHEDULE_GROUP turn on the lost
+	// MFA device paths (TLP-008). RESET_WAIT shortens the 72-hour wait on dev only.
+	if pool, client := os.Getenv("USER_POOL_ID"), os.Getenv("SERVER_CLIENT_ID"); pool != "" && client != "" && os.Getenv("RESET_SCHEDULE_GROUP") != "" {
+		h.MFA = &cognito.MFA{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool, ClientID: client}
+		wait, _ := time.ParseDuration(os.Getenv("RESET_WAIT"))
+		h.Resets = &reset.Pending{Store: h.Store, Now: time.Now, Wait: wait, Timers: &reset.Scheduler{
+			Client:    scheduler.NewFromConfig(cfg),
+			Group:     os.Getenv("RESET_SCHEDULE_GROUP"),
+			TargetARN: os.Getenv("RESET_TARGET_ARN"),
+			RoleARN:   os.Getenv("RESET_ROLE_ARN"),
+		}}
+		h.PortalURL = os.Getenv("PORTAL_URL")
+	}
+	// Invoke takes API Gateway requests and the reset timers' events.
+	lambda.Start(h.Invoke)
 }
