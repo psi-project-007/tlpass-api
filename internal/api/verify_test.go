@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -31,7 +32,11 @@ func inbox(t *testing.T, h *Handler, email string) string {
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("test inbox: %d %v", res.StatusCode, err)
 	}
-	return res.Body[len(`{"code":"`) : len(`{"code":"`)+6]
+	var got testInboxView
+	if err := json.Unmarshal([]byte(res.Body), &got); err != nil || len(got.Code) != 6 {
+		t.Fatalf("test inbox body %q: %v", res.Body, err)
+	}
+	return got.Code
 }
 
 func post(t *testing.T, h *Handler, route, body string) int {

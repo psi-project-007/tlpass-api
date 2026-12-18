@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/psi-project-007/tlpass-api/internal/store"
+	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
 
 // MaxWrongUnlocks is how many wrong master passwords in a row on the unlock screen end the
@@ -41,19 +42,34 @@ func (h *Handler) unlockFailed(ctx context.Context, req request, user string) re
 	if n < MaxWrongUnlocks {
 		return jsonResponse(http.StatusOK, unlockResult{AttemptsLeft: MaxWrongUnlocks - n})
 	}
-	if err := h.Store.ResetWrongUnlock(ctx, user); err != nil {
-		return internal(err)
-	}
-	if err := h.Store.DeleteSession(ctx, user, claim(req, "origin_jti")); err != nil {
+	// The reset and the session delete are one transaction: a failure leaves the count at
+	// 5, so the next wrong password tries again to end the session.
+	if err := h.Store.EndWrongUnlocks(ctx, user, claim(req, "origin_jti")); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return internal(err)
 	}
 	// A failed email is logged; the logout stands.
-	if email := claim(req, "email"); email != "" && h.Mail != nil {
-		if err := h.Mail.Send(ctx, email, wrongUnlockSubject, wrongUnlockText); err != nil {
+	if email := claim(req, "email"); email != "" {
+		if err := h.notify(ctx, email, wrongUnlockSubject, wrongUnlockText); err != nil {
 			slog.Error("wrong unlock email", "err", err)
 		}
 	}
 	return jsonResponse(http.StatusOK, unlockResult{Ended: true})
+}
+
+// notify emails a notice (no code) to the user. A reserved .test address never gets email:
+// where TestInbox is on (dev, local) the subject goes to the test inbox for a day, so an
+// end-to-end test can check the notice was sent, and elsewhere it is dropped.
+func (h *Handler) notify(ctx context.Context, email, subject, text string) error {
+	if verify.IsTestAddress(email) {
+		if !h.TestInbox {
+			return nil
+		}
+		return h.Store.PutTestNote(ctx, email, subject, h.Now())
+	}
+	if h.Mail == nil {
+		return nil
+	}
+	return h.Mail.Send(ctx, email, subject, text)
 }
 
 // unlockSucceeded resets the count after a right master password (POST /unlock/succeeded).

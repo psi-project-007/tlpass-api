@@ -16,6 +16,7 @@ type Memory struct {
 	sessions  map[string]Session // user id + "/" + session id
 	verify    map[string]memVerify
 	testCodes map[string]testCode
+	testNotes map[string][]testNote
 }
 
 // NewMemory returns an empty in-memory store.
@@ -28,6 +29,7 @@ func NewMemory() *Memory {
 		sessions:  map[string]Session{},
 		verify:    map[string]memVerify{},
 		testCodes: map[string]testCode{},
+		testNotes: map[string][]testNote{},
 	}
 }
 
@@ -134,6 +136,19 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID string) error {
 		p.Lockout.WrongUnlock = 0
 		m.profiles[userID] = p
 	}
+	return nil
+}
+
+func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	p.Lockout.WrongUnlock = 0
+	m.profiles[userID] = p
+	delete(m.sessions, userID+"/"+sessionID)
 	return nil
 }
 

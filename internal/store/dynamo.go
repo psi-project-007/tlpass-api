@@ -221,7 +221,7 @@ func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) 
 	return err
 }
 
-// AddWrongUnlock is one atomic ADD on lockout.wrongUnlock, so parallel calls each count.
+// AddWrongUnlock is one atomic SET ... + 1 on lockout.wrongUnlock, so parallel calls each count.
 // A profile from before TLP-018 has no lockout map, and DynamoDB refuses a nested path under
 // a missing map, so the first call creates the map and tries again.
 func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID string) (int, error) {
@@ -246,12 +246,15 @@ func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID string) (int, error)
 
 func (d *Dynamo) addWrongUnlock(ctx context.Context, userID string) (int, error) {
 	res, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                 &d.Table,
-		Key:                       key(userPK(userID), profileSK),
-		UpdateExpression:          aws.String("ADD lockout.wrongUnlock :one"),
-		ConditionExpression:       aws.String("attribute_exists(slots.master)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":one": &types.AttributeValueMemberN{Value: "1"}},
-		ReturnValues:              types.ReturnValueUpdatedNew,
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("SET lockout.wrongUnlock = if_not_exists(lockout.wrongUnlock, :zero) + :one"),
+		ConditionExpression: aws.String("attribute_exists(slots.master)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero": &types.AttributeValueMemberN{Value: "0"},
+			":one":  &types.AttributeValueMemberN{Value: "1"},
+		},
+		ReturnValues: types.ReturnValueUpdatedNew,
 	})
 	if isConditionFailed(err) {
 		return 0, ErrNotFound
@@ -279,6 +282,30 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID string) error {
 	})
 	if isConditionFailed(err) {
 		return nil
+	}
+	return err
+}
+
+// EndWrongUnlocks resets lockout.wrongUnlock and deletes the session in one transaction, so a
+// failure leaves both as they were and a retry still ends the session.
+func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string) error {
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Update: &types.Update{
+				TableName:                 &d.Table,
+				Key:                       key(userPK(userID), profileSK),
+				UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero"),
+				ConditionExpression:       aws.String("attribute_exists(lockout)"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+			}},
+			{Delete: &types.Delete{
+				TableName: &d.Table,
+				Key:       key(userPK(userID), sessionPrefix+sessionID),
+			}},
+		},
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
 	}
 	return err
 }

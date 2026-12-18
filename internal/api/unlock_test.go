@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -34,6 +35,7 @@ func wrongUnlock(t *testing.T, h *Handler) (int, map[string]any) {
 
 func TestFifthWrongUnlockEndsTheSession(t *testing.T) {
 	h, m := newUnlockHandler(t)
+	h.TestInbox = true
 	other := map[string]string{"sub": userA, "origin_jti": "jti-other"}
 	if status, _ := callWith(t, h, "POST /sessions", nil, other); status != http.StatusCreated {
 		t.Fatal(status)
@@ -44,16 +46,19 @@ func TestFifthWrongUnlockEndsTheSession(t *testing.T) {
 			t.Fatalf("attempt %d: %d %v", i, status, body)
 		}
 	}
-	if len(m.to) != 0 {
-		t.Fatalf("email before the 5th: %v", m.subjects)
+	if notes := testNotes(t, h, "demo@example.test"); len(notes) != 0 {
+		t.Fatalf("notice before the 5th: %v", notes)
 	}
 	status, body := wrongUnlock(t, h)
 	if status != http.StatusOK || body["ended"] != true || body["attemptsLeft"] != float64(0) {
 		t.Fatalf("5th: %d %v", status, body)
 	}
-	// One email to the token's address.
-	if len(m.to) != 1 || m.to[0] != "demo@example.test" || m.subjects[0] != wrongUnlockSubject {
-		t.Errorf("mail %v %v", m.to, m.subjects)
+	// One notice to the token's address: a .test address goes to the test inbox, never email.
+	if notes := testNotes(t, h, "demo@example.test"); len(notes) != 1 || notes[0] != wrongUnlockSubject {
+		t.Errorf("test inbox %v", notes)
+	}
+	if len(m.to) != 0 {
+		t.Errorf("emailed a .test address: %v", m.to)
 	}
 	// This sign-in is over on every route, refreshed tokens included (same origin_jti).
 	if _, err := h.Store.GetSession(context.Background(), userA, "jti-u"); err == nil {
@@ -101,5 +106,53 @@ func TestWrongUnlockNeedsAVault(t *testing.T) {
 	h := newHandler()
 	if status, body := call(t, h, "POST /unlock/failed", "", nil, map[string]string{"sub": userA}); status != http.StatusNotFound || body["error"] != "no_profile" {
 		t.Errorf("%d %v", status, body)
+	}
+}
+
+// testNotes reads the notices in the test inbox of a .test address.
+func testNotes(t *testing.T, h *Handler, email string) []string {
+	t.Helper()
+	res, err := h.Handle(context.Background(), request{RouteKey: "GET /test-inbox",
+		QueryStringParameters: map[string]string{"email": email}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	var got testInboxView
+	if err := json.Unmarshal([]byte(res.Body), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got.Notifications
+}
+
+// A real address gets the notice by email, and nothing lands in the test inbox.
+func TestFifthWrongUnlockEmailsARealAddress(t *testing.T) {
+	h, m := newUnlockHandler(t)
+	h.TestInbox = true
+	claims := map[string]string{"sub": userA, "email": "demo@example.com", "origin_jti": "jti-u"}
+	for i := 0; i < MaxWrongUnlocks; i++ {
+		call(t, h, "POST /unlock/failed", "", nil, claims)
+	}
+	if len(m.to) != 1 || m.to[0] != "demo@example.com" || m.subjects[0] != wrongUnlockSubject {
+		t.Errorf("mail %v %v", m.to, m.subjects)
+	}
+	if notes := testNotes(t, h, "demo@example.test"); len(notes) != 0 {
+		t.Errorf("test inbox %v", notes)
+	}
+}
+
+// Without TestInbox (production) a .test address gets nothing at all.
+func TestWrongUnlockNoticeIsDroppedWithoutTestInbox(t *testing.T) {
+	h, m := newUnlockHandler(t)
+	for i := 0; i < MaxWrongUnlocks; i++ {
+		wrongUnlock(t, h)
+	}
+	if len(m.to) != 0 {
+		t.Errorf("mail %v", m.to)
+	}
+	if n, _ := h.Store.GetTestNotes(context.Background(), "demo@example.test", h.Now()); len(n) != 0 {
+		t.Errorf("stored %v", n)
 	}
 }

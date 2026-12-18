@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // TestWrongUnlockContract: lockout.wrongUnlock counts up on the profile, also on a profile
@@ -49,6 +50,73 @@ func TestWrongUnlockContract(t *testing.T) {
 			}
 			if n, err := s.AddWrongUnlock(ctx, "w1"); err != nil || n != 1 {
 				t.Fatalf("after reset add: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// EndWrongUnlocks resets the count and deletes the session together; other sessions stay.
+func TestEndWrongUnlocksContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("no profile: %v", err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-18T10:00:00Z"}
+			if err := s.CreateSignup(ctx, "w2", "we2", "2026-12-18T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateProfile(ctx, "w2", "we2", p); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"s1", "s2"} {
+				if err := s.CreateSession(ctx, "w2", Session{ID: id, CreatedAt: "2026-12-18T10:00:00Z"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 5; i++ {
+				if _, err := s.AddWrongUnlock(ctx, "w2"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "w2"); got.Lockout.WrongUnlock != 0 {
+				t.Errorf("count %d", got.Lockout.WrongUnlock)
+			}
+			if _, err := s.GetSession(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("s1: %v", err)
+			}
+			if _, err := s.GetSession(ctx, "w2", "s2"); err != nil {
+				t.Errorf("s2: %v", err)
+			}
+		})
+	}
+}
+
+// Notices to a .test address are kept for a day, oldest first, by normalized address.
+func TestTestNotesContract(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if n, err := s.GetTestNotes(ctx, "tn@example.test", at); err != nil || len(n) != 0 {
+				t.Fatalf("empty: %v %v", n, err)
+			}
+			if err := s.PutTestNote(ctx, "TN@example.test ", "first", at); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.PutTestNote(ctx, "tn@example.test", "second", at.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := s.GetTestNotes(ctx, "tn@example.test", at.Add(2*time.Minute)); err != nil || len(n) != 2 || n[0] != "first" || n[1] != "second" {
+				t.Fatalf("notes: %v %v", n, err)
+			}
+			if n, _ := s.GetTestNotes(ctx, "tn@example.test", at.Add(TestMailTTL+30*time.Second)); len(n) != 1 || n[0] != "second" {
+				t.Fatalf("after a day: %v", n)
 			}
 		})
 	}
