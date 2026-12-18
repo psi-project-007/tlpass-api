@@ -102,11 +102,6 @@ type Store interface {
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
-	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile and returns the new
-	// count (TLP-018); ErrNotFound if the vault is not set up.
-	AddWrongUnlock(ctx context.Context, userID string) (int, error)
-	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
-	ResetWrongUnlock(ctx context.Context, userID string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 
@@ -122,6 +117,12 @@ type Store interface {
 	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
 	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
 	DeleteItem(ctx context.Context, userID, itemID string) error
+
+	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile and returns the new
+	// count (TLP-018); ErrNotFound if the vault is not set up.
+	AddWrongUnlock(ctx context.Context, userID string) (int, error)
+	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
+	ResetWrongUnlock(ctx context.Context, userID string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error
