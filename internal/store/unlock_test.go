@@ -16,12 +16,13 @@ func nextID() string { ids++; return fmt.Sprintf("attempt-%d", ids) }
 // from before TLP-018 that has no lockout map, and resets to 0 (TPASS-174).
 func TestWrongUnlockContract(t *testing.T) {
 	ctx := context.Background()
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
 			if _, err := s.AddWrongUnlock(ctx, "w1", nextID()); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("no profile: %v", err)
 			}
-			if err := s.ResetWrongUnlock(ctx, "w1"); err != nil {
+			if err := s.ResetWrongUnlock(ctx, "w1", nextID(), at); err != nil {
 				t.Fatalf("reset without profile: %v", err)
 			}
 			if err := s.CreateSignup(ctx, "w1", "we1", "2026-12-18T10:00:00Z", Verification{}); err != nil {
@@ -36,7 +37,7 @@ func TestWrongUnlockContract(t *testing.T) {
 			if err := s.CreateProfile(ctx, "w1", "we1", p); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ResetWrongUnlock(ctx, "w1"); err != nil {
+			if err := s.ResetWrongUnlock(ctx, "w1", nextID(), at); err != nil {
 				t.Fatalf("reset before any count: %v", err)
 			}
 			for want := 1; want <= 3; want++ {
@@ -47,7 +48,7 @@ func TestWrongUnlockContract(t *testing.T) {
 			if got, _ := s.GetProfile(ctx, "w1"); got.Lockout.WrongUnlock != 3 || got.Slots != p.Slots {
 				t.Fatalf("profile %+v", got)
 			}
-			if err := s.ResetWrongUnlock(ctx, "w1"); err != nil {
+			if err := s.ResetWrongUnlock(ctx, "w1", nextID(), at); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := s.GetProfile(ctx, "w1"); got.Lockout.WrongUnlock != 0 {
@@ -66,6 +67,55 @@ func TestWrongUnlockContract(t *testing.T) {
 			}
 			if got, _ := s.GetProfile(ctx, "w1"); len(got.Lockout.WrongUnlockIDs) != 2 {
 				t.Fatalf("ids %v", got.Lockout.WrongUnlockIDs)
+			}
+		})
+	}
+}
+
+// A reset sent again (its answer was lost) changes nothing: wrong passwords counted after it
+// stay counted. A reset applied while there was no count is remembered too.
+func TestResentResetIsAppliedOnce(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-18T10:00:00Z"}
+			if err := s.CreateSignup(ctx, "w3", "we3", "2026-12-18T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateProfile(ctx, "w3", "we3", p); err != nil {
+				t.Fatal(err)
+			}
+			early := nextID()
+			if err := s.ResetWrongUnlock(ctx, "w3", early, at); err != nil { // no count yet
+				t.Fatal(err)
+			}
+			if _, err := s.AddWrongUnlock(ctx, "w3", nextID()); err != nil {
+				t.Fatal(err)
+			}
+			reset := nextID()
+			if err := s.ResetWrongUnlock(ctx, "w3", reset, at); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 4; i++ {
+				if _, err := s.AddWrongUnlock(ctx, "w3", nextID()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, id := range []string{reset, early} {
+				if err := s.ResetWrongUnlock(ctx, "w3", id, at.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := s.GetProfile(ctx, "w3"); got.Lockout.WrongUnlock != 4 {
+					t.Fatalf("resent reset %s cleared the count: %+v", id, got.Lockout)
+				}
+			}
+			if err := s.ResetWrongUnlock(ctx, "w3", nextID(), at); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "w3"); got.Lockout.WrongUnlock != 0 {
+				t.Fatalf("new reset %+v", got.Lockout)
 			}
 		})
 	}

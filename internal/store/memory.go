@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Memory is an in-memory Store for tests and local runs.
@@ -13,6 +14,7 @@ type Memory struct {
 	prelogins map[string]KDF
 	signups   map[string]string // user id -> email hash of a sign-up without a vault yet
 	profiles  map[string]Profile
+	resets    map[string]bool // user id + "/" + id of an applied wrong-unlock reset
 	items     map[string]map[string]Item
 	sessions  map[string]Session // user id + "/" + session id
 	verify    map[string]memVerify
@@ -27,6 +29,7 @@ func NewMemory() *Memory {
 		prelogins: map[string]KDF{},
 		signups:   map[string]string{},
 		profiles:  map[string]Profile{},
+		resets:    map[string]bool{},
 		items:     map[string]map[string]Item{},
 		sessions:  map[string]Session{},
 		verify:    map[string]memVerify{},
@@ -136,9 +139,13 @@ func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string) (int,
 	return p.Lockout.WrongUnlock, nil
 }
 
-func (m *Memory) ResetWrongUnlock(_ context.Context, userID string) error {
+func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.resets[userID+"/"+reset] {
+		return nil
+	}
+	m.resets[userID+"/"+reset] = true
 	if p, ok := m.profiles[userID]; ok {
 		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
 		m.profiles[userID] = p
