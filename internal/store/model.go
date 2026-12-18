@@ -60,6 +60,9 @@ type Profile struct {
 type Lockout struct {
 	// WrongUnlock counts wrong master passwords on the unlock screen in a row.
 	WrongUnlock int `dynamodbav:"wrongUnlock"`
+	// WrongUnlockIDs are the attempt ids already counted since the last reset, so a report
+	// sent again (its answer was lost) is not counted twice. At most MaxWrongUnlocks long.
+	WrongUnlockIDs []string `dynamodbav:"wrongUnlockIds,omitempty"`
 }
 
 // Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
@@ -118,9 +121,10 @@ type Store interface {
 	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
 	DeleteItem(ctx context.Context, userID, itemID string) error
 
-	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile and returns the new
-	// count (TLP-018); ErrNotFound if the vault is not set up.
-	AddWrongUnlock(ctx context.Context, userID string) (int, error)
+	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile for a new attempt id
+	// and returns the new count (TLP-018). An id already counted since the last reset changes
+	// nothing and returns the current count. ErrNotFound if the vault is not set up.
+	AddWrongUnlock(ctx context.Context, userID, attempt string) (int, error)
 	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
 	ResetWrongUnlock(ctx context.Context, userID string) error
 	// EndWrongUnlocks resets the count and deletes the session together, all or nothing:

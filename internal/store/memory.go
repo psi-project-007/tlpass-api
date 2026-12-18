@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -119,14 +120,18 @@ func (m *Memory) UpdateSettings(_ context.Context, userID string, s Settings) er
 	return nil
 }
 
-func (m *Memory) AddWrongUnlock(_ context.Context, userID string) (int, error) {
+func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
 	if !ok {
 		return 0, ErrNotFound
 	}
+	if slices.Contains(p.Lockout.WrongUnlockIDs, attempt) {
+		return p.Lockout.WrongUnlock, nil
+	}
 	p.Lockout.WrongUnlock++
+	p.Lockout.WrongUnlockIDs = append(slices.Clone(p.Lockout.WrongUnlockIDs), attempt)
 	m.profiles[userID] = p
 	return p.Lockout.WrongUnlock, nil
 }
@@ -135,7 +140,7 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p, ok := m.profiles[userID]; ok {
-		p.Lockout.WrongUnlock = 0
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
 		m.profiles[userID] = p
 	}
 	return nil
@@ -149,7 +154,7 @@ func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) er
 	if !ok || !live {
 		return ErrNotFound
 	}
-	p.Lockout.WrongUnlock = 0
+	p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
 	m.profiles[userID] = p
 	delete(m.sessions, userID+"/"+sessionID)
 	return nil
