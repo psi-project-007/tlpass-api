@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/verify"
@@ -27,12 +29,23 @@ type unlockResult struct {
 	Ended        bool `json:"ended"`
 }
 
+// attemptID is the portal's id for one wrong master password: a UUID, or anything of 8 to 64
+// letters, digits and dashes.
+var attemptID = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
+
 // unlockFailed counts one wrong master password on the unlock screen (POST /unlock/failed,
-// TLP-018). The count is on the profile, so reloading the page cannot reset it. The 5th in a
-// row resets the count, deletes this sign-in's session record, so its tokens (refreshed ones
-// too) get 401 from then on, and emails the user.
+// TLP-018). The count is on the profile, so reloading the page cannot reset it. The body names
+// the attempt, {"attempt": id}: a report sent again because its answer was lost is not counted
+// twice. The 5th in a row resets the count, deletes this sign-in's session record, so its
+// tokens (refreshed ones too) get 401 from then on, and emails the user.
 func (h *Handler) unlockFailed(ctx context.Context, req request, user string) response {
-	n, err := h.Store.AddWrongUnlock(ctx, user)
+	var body struct {
+		Attempt string `json:"attempt"`
+	}
+	if json.Unmarshal([]byte(req.Body), &body) != nil || !attemptID.MatchString(body.Attempt) {
+		return errorResponse(http.StatusBadRequest, "invalid_attempt")
+	}
+	n, err := h.Store.AddWrongUnlock(ctx, user, body.Attempt)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
 	}

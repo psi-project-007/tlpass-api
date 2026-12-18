@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -31,9 +33,16 @@ func newUnlockHandler(t *testing.T) (*Handler, *unlockMail) {
 	return h, m
 }
 
+var attempts atomic.Int64
+
+// newAttempt is a fresh attempt id, as the portal makes one per wrong master password.
+func newAttempt() string { return fmt.Sprintf("attempt-%08d", attempts.Add(1)) }
+
+func attemptBody(id string) string { return `{"attempt":"` + id + `"}` }
+
 func wrongUnlock(t *testing.T, h *Handler) (int, map[string]any) {
 	t.Helper()
-	return call(t, h, "POST /unlock/failed", "", nil, unlockClaims)
+	return call(t, h, "POST /unlock/failed", attemptBody(newAttempt()), nil, unlockClaims)
 }
 
 func TestFifthWrongUnlockEndsTheSession(t *testing.T) {
@@ -107,7 +116,7 @@ func TestRightUnlockResetsTheCount(t *testing.T) {
 
 func TestWrongUnlockNeedsAVault(t *testing.T) {
 	h := newHandler()
-	if status, body := call(t, h, "POST /unlock/failed", "", nil, map[string]string{"sub": userA}); status != http.StatusNotFound || body["error"] != "no_profile" {
+	if status, body := call(t, h, "POST /unlock/failed", attemptBody(newAttempt()), nil, map[string]string{"sub": userA}); status != http.StatusNotFound || body["error"] != "no_profile" {
 		t.Errorf("%d %v", status, body)
 	}
 }
@@ -136,7 +145,7 @@ func TestFifthWrongUnlockEmailsARealAddress(t *testing.T) {
 	h.TestInbox = true
 	claims := map[string]string{"sub": userA, "email": "demo@example.com", "origin_jti": "jti-u"}
 	for i := 0; i < MaxWrongUnlocks; i++ {
-		call(t, h, "POST /unlock/failed", "", nil, claims)
+		call(t, h, "POST /unlock/failed", attemptBody(newAttempt()), nil, claims)
 	}
 	if len(m.to) != 1 || m.to[0] != "demo@example.com" || m.subjects[0] != wrongUnlockSubject {
 		t.Errorf("mail %v %v", m.to, m.subjects)
@@ -169,7 +178,7 @@ func TestOverlappingFifthWrongUnlockSendsOneNotice(t *testing.T) {
 	for i := 1; i < MaxWrongUnlocks; i++ {
 		wrongUnlock(t, h)
 	}
-	req := request{RouteKey: "POST /unlock/failed"}
+	req := request{RouteKey: "POST /unlock/failed", Body: attemptBody(newAttempt())}
 	req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 		JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: unlockClaims},
 	}
@@ -179,12 +188,13 @@ func TestOverlappingFifthWrongUnlockSendsOneNotice(t *testing.T) {
 		t.Fatalf("first: %d %s", res.StatusCode, res.Body)
 	}
 	// ... and the second, counted as the 6th before the first reset, finds it ended.
-	if _, err := h.Store.AddWrongUnlock(ctx, userA); err != nil {
+	if _, err := h.Store.AddWrongUnlock(ctx, userA, newAttempt()); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < MaxWrongUnlocks-2; i++ {
-		_, _ = h.Store.AddWrongUnlock(ctx, userA)
+		_, _ = h.Store.AddWrongUnlock(ctx, userA, newAttempt())
 	}
+	req.Body = attemptBody(newAttempt())
 	if res := h.unlockFailed(ctx, req, userA); res.StatusCode != http.StatusOK || !strings.Contains(res.Body, `"ended":true`) {
 		t.Fatalf("second: %d %s", res.StatusCode, res.Body)
 	}
@@ -193,5 +203,36 @@ func TestOverlappingFifthWrongUnlockSendsOneNotice(t *testing.T) {
 	}
 	if p, _ := h.Store.GetProfile(ctx, userA); p.Lockout.WrongUnlock != 0 {
 		t.Errorf("count %d", p.Lockout.WrongUnlock)
+	}
+}
+
+// TPASS-174: a report sent again with the same attempt id (its answer was lost) is not counted
+// twice, and a body without a valid id is refused. Codex's case: the first report counted but
+// its answer was lost; four wrong passwords must still leave one attempt.
+func TestResentWrongUnlockIsCountedOnce(t *testing.T) {
+	h, m := newUnlockHandler(t)
+	for _, body := range []string{"", "{}", `{"attempt":"short"}`, `{"attempt":"has spaces in it"}`} {
+		if status, res := call(t, h, "POST /unlock/failed", body, nil, unlockClaims); status != http.StatusBadRequest || res["error"] != "invalid_attempt" {
+			t.Fatalf("body %q: %d %v", body, status, res)
+		}
+	}
+	first := newAttempt()
+	for i := 0; i < 2; i++ {
+		if status, res := call(t, h, "POST /unlock/failed", attemptBody(first), nil, unlockClaims); status != http.StatusOK || res["attemptsLeft"] != float64(4) {
+			t.Fatalf("report %d of the first attempt: %d %v", i+1, status, res)
+		}
+	}
+	for want := 3; want >= 1; want-- {
+		if _, res := wrongUnlock(t, h); res["attemptsLeft"] != float64(want) || res["ended"] != false {
+			t.Fatalf("want %d left: %v", want, res)
+		}
+	}
+	if len(m.to) != 0 {
+		t.Fatalf("notice after 4 attempts: %v", m.to)
+	}
+	// After a reset the ids are forgotten, so the count starts again.
+	call(t, h, "POST /unlock/succeeded", "", nil, unlockClaims)
+	if _, res := call(t, h, "POST /unlock/failed", attemptBody(first), nil, unlockClaims); res["attemptsLeft"] != float64(4) {
+		t.Fatalf("after reset: %v", res)
 	}
 }

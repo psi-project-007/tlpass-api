@@ -3,9 +3,14 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
+
+var ids int
+
+func nextID() string { ids++; return fmt.Sprintf("attempt-%d", ids) }
 
 // TestWrongUnlockContract: lockout.wrongUnlock counts up on the profile, also on a profile
 // from before TLP-018 that has no lockout map, and resets to 0 (TPASS-174).
@@ -13,7 +18,7 @@ func TestWrongUnlockContract(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
-			if _, err := s.AddWrongUnlock(ctx, "w1"); !errors.Is(err, ErrNotFound) {
+			if _, err := s.AddWrongUnlock(ctx, "w1", nextID()); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("no profile: %v", err)
 			}
 			if err := s.ResetWrongUnlock(ctx, "w1"); err != nil {
@@ -23,7 +28,7 @@ func TestWrongUnlockContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			// A sign-up without a vault has nothing to unlock.
-			if _, err := s.AddWrongUnlock(ctx, "w1"); !errors.Is(err, ErrNotFound) {
+			if _, err := s.AddWrongUnlock(ctx, "w1", nextID()); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("before setup: %v", err)
 			}
 			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
@@ -35,7 +40,7 @@ func TestWrongUnlockContract(t *testing.T) {
 				t.Fatalf("reset before any count: %v", err)
 			}
 			for want := 1; want <= 3; want++ {
-				if n, err := s.AddWrongUnlock(ctx, "w1"); err != nil || n != want {
+				if n, err := s.AddWrongUnlock(ctx, "w1", nextID()); err != nil || n != want {
 					t.Fatalf("add %d: %d %v", want, n, err)
 				}
 			}
@@ -48,8 +53,19 @@ func TestWrongUnlockContract(t *testing.T) {
 			if got, _ := s.GetProfile(ctx, "w1"); got.Lockout.WrongUnlock != 0 {
 				t.Fatalf("after reset %+v", got.Lockout)
 			}
-			if n, err := s.AddWrongUnlock(ctx, "w1"); err != nil || n != 1 {
+			again := nextID()
+			if n, err := s.AddWrongUnlock(ctx, "w1", again); err != nil || n != 1 {
 				t.Fatalf("after reset add: %d %v", n, err)
+			}
+			// The same attempt again (a resent report) is not counted.
+			if n, err := s.AddWrongUnlock(ctx, "w1", again); err != nil || n != 1 {
+				t.Fatalf("resent attempt: %d %v", n, err)
+			}
+			if n, err := s.AddWrongUnlock(ctx, "w1", nextID()); err != nil || n != 2 {
+				t.Fatalf("next attempt: %d %v", n, err)
+			}
+			if got, _ := s.GetProfile(ctx, "w1"); len(got.Lockout.WrongUnlockIDs) != 2 {
+				t.Fatalf("ids %v", got.Lockout.WrongUnlockIDs)
 			}
 		})
 	}
@@ -77,7 +93,7 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 				}
 			}
 			for i := 0; i < 5; i++ {
-				if _, err := s.AddWrongUnlock(ctx, "w2"); err != nil {
+				if _, err := s.AddWrongUnlock(ctx, "w2", nextID()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -94,7 +110,7 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 				t.Errorf("s2: %v", err)
 			}
 			// s1 is already gone: nothing changes and the caller learns it did not end it.
-			if _, err := s.AddWrongUnlock(ctx, "w2"); err != nil {
+			if _, err := s.AddWrongUnlock(ctx, "w2", nextID()); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
