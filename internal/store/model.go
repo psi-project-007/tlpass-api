@@ -124,7 +124,8 @@ type Store interface {
 	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
 	ResetWrongUnlock(ctx context.Context, userID string) error
 	// EndWrongUnlocks resets the count and deletes the session together, all or nothing:
-	// the 5th wrong unlock (TLP-018).
+	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
+	// already gone (another request ended it) or there is no profile.
 	EndWrongUnlocks(ctx context.Context, userID, sessionID string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.

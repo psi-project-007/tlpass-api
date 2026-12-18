@@ -93,6 +93,16 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 			if _, err := s.GetSession(ctx, "w2", "s2"); err != nil {
 				t.Errorf("s2: %v", err)
 			}
+			// s1 is already gone: nothing changes and the caller learns it did not end it.
+			if _, err := s.AddWrongUnlock(ctx, "w2"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("ended twice: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "w2"); got.Lockout.WrongUnlock != 1 {
+				t.Errorf("count after a refused end %d", got.Lockout.WrongUnlock)
+			}
 		})
 	}
 }

@@ -143,7 +143,8 @@ func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
-	if !ok {
+	_, live := m.sessions[userID+"/"+sessionID]
+	if !ok || !live {
 		return ErrNotFound
 	}
 	p.Lockout.WrongUnlock = 0

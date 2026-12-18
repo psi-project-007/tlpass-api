@@ -43,8 +43,17 @@ func (h *Handler) unlockFailed(ctx context.Context, req request, user string) re
 		return jsonResponse(http.StatusOK, unlockResult{AttemptsLeft: MaxWrongUnlocks - n})
 	}
 	// The reset and the session delete are one transaction: a failure leaves the count at
-	// 5, so the next wrong password tries again to end the session.
-	if err := h.Store.EndWrongUnlocks(ctx, user, claim(req, "origin_jti")); err != nil && !errors.Is(err, store.ErrNotFound) {
+	// 5, so the next wrong password tries again to end the session. Only the request that
+	// actually ends the session sends the notice; one that finds it already ended (two wrong
+	// passwords at once) just resets the count.
+	err = h.Store.EndWrongUnlocks(ctx, user, claim(req, "origin_jti"))
+	if errors.Is(err, store.ErrNotFound) {
+		if err := h.Store.ResetWrongUnlock(ctx, user); err != nil {
+			return internal(err)
+		}
+		return jsonResponse(http.StatusOK, unlockResult{Ended: true})
+	}
+	if err != nil {
 		return internal(err)
 	}
 	// A failed email is logged; the logout stands.

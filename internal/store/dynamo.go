@@ -301,6 +301,8 @@ func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string) 
 			{Delete: &types.Delete{
 				TableName: &d.Table,
 				Key:       key(userPK(userID), sessionPrefix+sessionID),
+				// Only the request that finds the session ends it, so only one sends the notice.
+				ConditionExpression: aws.String("attribute_exists(PK)"),
 			}},
 		},
 	})

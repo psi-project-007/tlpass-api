@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
+
+	"github.com/aws/aws-lambda-go/events"
 )
 
 // unlockMail records the emails the unlock routes send.
@@ -154,5 +157,41 @@ func TestWrongUnlockNoticeIsDroppedWithoutTestInbox(t *testing.T) {
 	}
 	if n, _ := h.Store.GetTestNotes(context.Background(), "demo@example.test", h.Now()); len(n) != 0 {
 		t.Errorf("stored %v", n)
+	}
+}
+
+// Two wrong passwords at once after the 4th: both pass the session check, but only the one
+// that ends the session sends the notice. The other finds it gone, resets the count and
+// sends nothing.
+func TestOverlappingFifthWrongUnlockSendsOneNotice(t *testing.T) {
+	h, _ := newUnlockHandler(t)
+	h.TestInbox = true
+	for i := 1; i < MaxWrongUnlocks; i++ {
+		wrongUnlock(t, h)
+	}
+	req := request{RouteKey: "POST /unlock/failed"}
+	req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+		JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: unlockClaims},
+	}
+	ctx := context.Background()
+	// Both requests are past the session check: the first ends the session ...
+	if res := h.unlockFailed(ctx, req, userA); res.StatusCode != http.StatusOK || !strings.Contains(res.Body, `"ended":true`) {
+		t.Fatalf("first: %d %s", res.StatusCode, res.Body)
+	}
+	// ... and the second, counted as the 6th before the first reset, finds it ended.
+	if _, err := h.Store.AddWrongUnlock(ctx, userA); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxWrongUnlocks-2; i++ {
+		_, _ = h.Store.AddWrongUnlock(ctx, userA)
+	}
+	if res := h.unlockFailed(ctx, req, userA); res.StatusCode != http.StatusOK || !strings.Contains(res.Body, `"ended":true`) {
+		t.Fatalf("second: %d %s", res.StatusCode, res.Body)
+	}
+	if notes := testNotes(t, h, "demo@example.test"); len(notes) != 1 {
+		t.Errorf("notices %v", notes)
+	}
+	if p, _ := h.Store.GetProfile(ctx, userA); p.Lockout.WrongUnlock != 0 {
+		t.Errorf("count %d", p.Lockout.WrongUnlock)
 	}
 }
