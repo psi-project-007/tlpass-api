@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,7 +17,8 @@ type Memory struct {
 	profiles  map[string]Profile
 	resets    map[string]bool // user id + "/" + id of an applied wrong-unlock reset
 	items     map[string]map[string]Item
-	sessions  map[string]Session // user id + "/" + session id
+	sessions  map[string]Session           // user id + "/" + session id
+	gone      map[string]map[string]string // user id -> item id -> updatedAt of its permanent delete
 	verify    map[string]memVerify
 	testCodes map[string]testCode
 	testNotes map[string][]testNote
@@ -31,6 +33,7 @@ func NewMemory() *Memory {
 		resets:    map[string]bool{},
 		items:     map[string]map[string]Item{},
 		sessions:  map[string]Session{},
+		gone:      map[string]map[string]string{},
 		verify:    map[string]memVerify{},
 		testCodes: map[string]testCode{},
 		testNotes: map[string][]testNote{},
@@ -190,6 +193,51 @@ func (m *Memory) ListItemsPage(ctx context.Context, userID, after string, limit 
 	return out, "", nil
 }
 
+func (m *Memory) ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) ([]Item, *SincePos, error) {
+	r, err := sinceRangesFor(since)
+	if err != nil {
+		return nil, nil, err
+	}
+	type record struct {
+		sk string
+		it Item
+	}
+	all, _ := m.ListItems(ctx, userID)
+	recs := make([]record, 0, len(all))
+	for _, it := range all {
+		recs = append(recs, record{itemPrefix + it.ID, it})
+	}
+	m.mu.Lock()
+	for id, at := range m.gone[userID] {
+		recs = append(recs, record{gonePrefix + id, Item{ID: id, UpdatedAt: at, Gone: true}})
+	}
+	m.mu.Unlock()
+	// The order of LSI1: updatedAt, then SK.
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].it.UpdatedAt != recs[j].it.UpdatedAt {
+			return recs[i].it.UpdatedAt < recs[j].it.UpdatedAt
+		}
+		return recs[i].sk < recs[j].sk
+	})
+	out := []Item{}
+	lastSK := ""
+	for _, rec := range recs {
+		u := rec.it.UpdatedAt
+		if !r.has(u) {
+			continue
+		}
+		if after != nil && (u < after.UpdatedAt || u == after.UpdatedAt && rec.sk <= after.SK) {
+			continue
+		}
+		if len(out) == limit {
+			return out, &SincePos{UpdatedAt: out[len(out)-1].UpdatedAt, SK: lastSK}, nil
+		}
+		out = append(out, rec.it)
+		lastSK = rec.sk
+	}
+	return out, nil, nil
+}
+
 func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,7 +275,7 @@ func (m *Memory) UpdateItem(_ context.Context, userID string, it Item) (Item, er
 	return it, nil
 }
 
-func (m *Memory) DeleteItem(_ context.Context, userID, itemID string) error {
+func (m *Memory) DeleteItem(_ context.Context, userID, itemID, at string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.items[userID][itemID]
@@ -235,6 +283,10 @@ func (m *Memory) DeleteItem(_ context.Context, userID, itemID string) error {
 		return ErrNotFound
 	}
 	delete(m.items[userID], itemID)
+	if m.gone[userID] == nil {
+		m.gone[userID] = map[string]string{}
+	}
+	m.gone[userID][itemID] = at
 	return nil
 }
 
@@ -257,6 +309,20 @@ func (m *Memory) GetSession(_ context.Context, userID, sessionID string) (Sessio
 		return Session{}, ErrNotFound
 	}
 	return s, nil
+}
+
+func (m *Memory) ListSessions(_ context.Context, userID string) ([]Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Session{}
+	for k, s := range m.sessions {
+		if id, ok := strings.CutPrefix(k, userID+"/"); ok {
+			s.ID = id
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 func (m *Memory) TouchSession(_ context.Context, userID, sessionID, at string) error {
