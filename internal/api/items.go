@@ -68,7 +68,7 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 // TPASS-180 AC3): 403 email_unverified while the profile is missing or has no
 // emailVerifiedAt. It returns nil when the write may go ahead.
 func (h *Handler) requireVerified(ctx context.Context, user string) *response {
-	p, err := h.Store.GetProfile(ctx, user)
+	p, err := h.profile(ctx, user)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		res := internal(err)
 		return &res
@@ -78,6 +78,45 @@ func (h *Handler) requireVerified(ctx context.Context, user string) *response {
 		return &res
 	}
 	return nil
+}
+
+type profileKey struct{}
+
+type profileRead struct {
+	p   store.Profile
+	err error
+}
+
+// profile reads the caller's profile once per request: route checks and the write guard share it.
+func (h *Handler) profile(ctx context.Context, user string) (store.Profile, error) {
+	if r, ok := ctx.Value(profileKey{}).(profileRead); ok {
+		return r.p, r.err
+	}
+	return h.Store.GetProfile(ctx, user)
+}
+
+// requireConfirmedVault guards the vault routes (TPASS-217 AC2): 403 recovery_unconfirmed
+// until the recovery key is confirmed, after the first setup and again after a new key is made
+// (TLP-040) until its words are checked. A write by an unverified account keeps getting
+// email_unverified first (TPASS-180 AC3). It returns the context carrying the profile it read,
+// so the write guard does not read it again.
+func (h *Handler) requireConfirmedVault(ctx context.Context, user string, write bool) (context.Context, *response) {
+	p, err := h.Store.GetProfile(ctx, user)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		res := internal(err)
+		return ctx, &res
+	}
+	ctx = context.WithValue(ctx, profileKey{}, profileRead{p, err})
+	if write {
+		if res := h.requireVerified(ctx, user); res != nil {
+			return ctx, res
+		}
+	}
+	if err != nil || p.RecoveryConfirmedAt == "" {
+		res := errorResponse(http.StatusForbidden, "recovery_unconfirmed")
+		return ctx, &res
+	}
+	return ctx, nil
 }
 
 func (h *Handler) createItem(ctx context.Context, req request, user string) response {
