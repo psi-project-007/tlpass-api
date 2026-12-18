@@ -136,6 +136,9 @@ type Store interface {
 	GetSession(ctx context.Context, userID, sessionID string) (Session, error)
 	// TouchSession sets lastActiveAt; ErrNotFound if the session is gone.
 	TouchSession(ctx context.Context, userID, sessionID, at string) error
+	// ListSessions returns every session record of the user (SK begins_with SESSION#),
+	// expired ones included: DynamoDB TTL deletes them late (TLP-009).
+	ListSessions(ctx context.Context, userID string) ([]Session, error)
 	// DeleteSession deletes a session record, which ends that sign-in on every route (TLP-006).
 	// Deleting one that is already gone is not an error.
 	DeleteSession(ctx context.Context, userID, sessionID string) error

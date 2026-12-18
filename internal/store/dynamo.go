@@ -503,6 +503,42 @@ func (d *Dynamo) GetSession(ctx context.Context, userID, sessionID string) (Sess
 	return s, nil
 }
 
+// ListSessions queries the user's partition for SK begins_with SESSION#, so it can only
+// return the caller's own sessions.
+func (d *Dynamo) ListSessions(ctx context.Context, userID string) ([]Session, error) {
+	out := []Session{}
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		// Strongly consistent, so a session ended a moment ago never shows up again.
+		ConsistentRead: aws.Bool(true),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+			":sk": &types.AttributeValueMemberS{Value: sessionPrefix},
+		},
+	}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			var s Session
+			if err := attributevalue.UnmarshalMap(av, &s); err != nil {
+				return nil, err
+			}
+			if sk, ok := av["SK"].(*types.AttributeValueMemberS); ok {
+				s.ID = strings.TrimPrefix(sk.Value, sessionPrefix)
+			}
+			out = append(out, s)
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+}
+
 func (d *Dynamo) TouchSession(ctx context.Context, userID, sessionID, at string) error {
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                 &d.Table,
