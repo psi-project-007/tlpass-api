@@ -86,15 +86,21 @@ type Store interface {
 	GetProfile(ctx context.Context, userID string) (Profile, error)
 	// CreateSignup writes the unverified profile (GSI1PK = UNVERIFIED) and the prelogin record
 	// with the user id, at Cognito sign-up (TLP-001); ErrExists if a profile exists.
-	CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error
+	// It also stores the first email code (TLP-002).
+	CreateSignup(ctx context.Context, userID, emailHash, createdAt string, v Verification) error
 	// CreateProfile sets up the vault on the profile and copies the KDF settings to the
-	// prelogin record (TLP-037); ErrExists if the vault is already set up.
+	// prelogin record (TLP-037); ErrExists if the vault is already set up, ErrNotFound when
+	// there is no sign-up record or the cleanup has claimed it (TPASS-128). It never sets
+	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 
 	ListItems(ctx context.Context, userID string) ([]Item, error)
+	// ListItemsPage returns up to limit items after the item id `after` ("" for the first page),
+	// in id order, and the id to continue after ("" on the last page).
+	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
@@ -113,6 +119,8 @@ type Store interface {
 	// DeleteSession deletes a session record, which ends that sign-in on every route (TLP-006).
 	// Deleting one that is already gone is not an error.
 	DeleteSession(ctx context.Context, userID, sessionID string) error
+
+	VerifyStore
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

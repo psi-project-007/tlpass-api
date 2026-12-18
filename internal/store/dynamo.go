@@ -110,15 +110,18 @@ func (d *Dynamo) GetProfile(ctx context.Context, userID string) (Profile, error)
 
 const unverified = "UNVERIFIED"
 
-func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt string) error {
+func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt string, v Verification) error {
 	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+	rec, err := attributevalue.MarshalMap(signupRecord{Verification: v, EmailHash: emailHash, CreatedAt: createdAt})
+	if err != nil {
+		return err
+	}
+	rec["GSI1PK"], rec["GSI1SK"] = str(unverified), str(createdAt)
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{Put: &types.Put{
-				TableName: &d.Table,
-				Item: withKey(map[string]types.AttributeValue{
-					"createdAt": str(createdAt), "GSI1PK": str(unverified), "GSI1SK": str(createdAt),
-				}, userPK(userID), profileSK),
+				TableName:           &d.Table,
+				Item:                withKey(rec, userPK(userID), profileSK),
 				ConditionExpression: aws.String("attribute_not_exists(PK)"),
 			}},
 			{Put: &types.Put{
@@ -136,39 +139,50 @@ func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt 
 func (d *Dynamo) CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error {
 	vals, err := attributevalue.MarshalMap(map[string]any{
 		":kdf": p.KDF, ":slots": p.Slots, ":verifier": p.RecoveryVerifierHash, ":settings": p.Settings,
-		":verified": p.EmailVerifiedAt, ":created": p.CreatedAt, ":user": userID,
+		":created": p.CreatedAt, ":user": userID,
 	})
 	if err != nil {
 		return err
 	}
 	profileVals := map[string]types.AttributeValue{}
-	for _, k := range []string{":kdf", ":slots", ":verifier", ":settings", ":verified", ":created"} {
+	for _, k := range []string{":kdf", ":slots", ":verifier", ":settings", ":created"} {
 		profileVals[k] = vals[k]
 	}
-	// The sign-up record from the pre-signup trigger is updated in place. Setting
-	// emailVerifiedAt stands in for email verification (TLP-002) until it is built, so the
-	// record also leaves the UNVERIFIED index.
+	// The sign-up record from the pre-signup trigger is updated in place. Its email state
+	// (emailVerifiedAt, the code and the UNVERIFIED index) belongs to VerifyEmail (TLP-002).
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{Update: &types.Update{
 				TableName: &d.Table,
 				Key:       key(userPK(userID), profileSK),
 				UpdateExpression: aws.String("SET kdf = :kdf, slots = :slots, recoveryVerifier = :verifier, " +
-					"settings = :settings, emailVerifiedAt = :verified, createdAt = if_not_exists(createdAt, :created) " +
-					"REMOVE GSI1PK, GSI1SK"),
-				ConditionExpression:       aws.String("attribute_not_exists(slots)"),
+					"settings = :settings, createdAt = if_not_exists(createdAt, :created)"),
+				// Only on a live sign-up record: never recreate an account the cleanup claimed
+				// or deleted (TPASS-128).
+				ConditionExpression: aws.String("attribute_exists(PK) AND attribute_not_exists(slots) AND " +
+					"attribute_not_exists(cleanupAt)"),
 				ExpressionAttributeValues: profileVals,
 			}},
 			{Update: &types.Update{
-				TableName:                 &d.Table,
-				Key:                       key(emailPK(emailHash), preloginSK),
-				UpdateExpression:          aws.String("SET kdf = :kdf, userId = :user"),
+				TableName:        &d.Table,
+				Key:              key(emailPK(emailHash), preloginSK),
+				UpdateExpression: aws.String("SET kdf = :kdf"),
+				// The email's lookup must still be this account's, not a newer sign-up's.
+				ConditionExpression:       aws.String("userId = :user"),
 				ExpressionAttributeValues: map[string]types.AttributeValue{":kdf": vals[":kdf"], ":user": vals[":user"]},
 			}},
 		},
 	})
 	if isConditionFailed(err) {
-		return ErrExists
+		var r struct {
+			Slots map[string]any `dynamodbav:"slots"`
+		}
+		if gerr := d.get(ctx, userPK(userID), profileSK, &r); gerr == nil && r.Slots != nil {
+			return ErrExists
+		} else if gerr != nil && !errors.Is(gerr, ErrNotFound) {
+			return gerr
+		}
+		return ErrNotFound
 	}
 	return err
 }
@@ -244,6 +258,40 @@ func (d *Dynamo) ListItems(ctx context.Context, userID string) ([]Item, error) {
 		}
 		in.ExclusiveStartKey = res.LastEvaluatedKey
 	}
+}
+
+// ListItemsPage reads one Query page. The partition always comes from userID, never from
+// the caller's token, so a token can only continue inside the caller's own items.
+func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error) {
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
+			":sk": &types.AttributeValueMemberS{Value: itemPrefix},
+		},
+		Limit: aws.Int32(int32(limit)),
+	}
+	if after != "" {
+		in.ExclusiveStartKey = key(userPK(userID), itemPrefix+after)
+	}
+	res, err := d.DB.Query(ctx, in)
+	if err != nil {
+		return nil, "", err
+	}
+	out := []Item{}
+	for _, av := range res.Items {
+		it, err := itemFrom(av)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, it)
+	}
+	next := ""
+	if sk, ok := res.LastEvaluatedKey["SK"].(*types.AttributeValueMemberS); ok && len(out) > 0 {
+		next = strings.TrimPrefix(sk.Value, itemPrefix)
+	}
+	return out, next, nil
 }
 
 func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {

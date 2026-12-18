@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"io"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/psi-project-007/tlpass-api/internal/api"
 	"github.com/psi-project-007/tlpass-api/internal/store"
+	"github.com/psi-project-007/tlpass-api/internal/triggers"
 )
 
 // routeKey turns a request into the API Gateway route key the handler expects.
@@ -27,12 +29,85 @@ func routeKey(method, path string) (string, map[string]string) {
 	return method + " " + path, nil
 }
 
+// localUser is the user id cmd/local gives an email: the first 32 hex digits of its hash.
+func localUser(email string) string { return api.EmailHash(email)[:32] }
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "listen address")
 	origin := flag.String("origin", "http://localhost:5173", "allowed CORS origin")
 	flag.Parse()
 
-	h := &api.Handler{Store: store.NewMemory(), Now: time.Now}
+	// The test inbox is on, so the portal's offline e2e tests read the email codes.
+	h := &api.Handler{Store: store.NewMemory(), Now: time.Now, TestInbox: true}
+	signups := &triggers.Handler{Store: h.Store, Now: time.Now, TestInbox: true}
+
+	// POST /local/signup stands in for Cognito's sign-up: it runs the real pre-signup
+	// trigger for the user id the X-Local-User email maps to, which writes the unverified
+	// profile and sends the code to the test inbox (.test addresses) (TLP-001, TLP-002).
+	http.HandleFunc("/local/signup", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", *origin)
+		w.Header().Set("Access-Control-Allow-Headers", "content-type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var body struct {
+			Email string `json:"email"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		ev, _ := json.Marshal(map[string]any{
+			"triggerSource": "PreSignUp_SignUp", "userName": localUser(body.Email),
+			"request": map[string]any{"userAttributes": map[string]string{"email": body.Email}}, "response": map[string]any{},
+		})
+		if _, err := signups.Handle(r.Context(), ev); err != nil {
+			http.Error(w, "exists", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// POST /local/expire-code backdates the pending code of an email so it has expired and a
+	// resend is allowed, the local stand-in for e2e/table.ts on the dev table (TPASS-129 AC2).
+	http.HandleFunc("/local/expire-code", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", *origin)
+		w.Header().Set("Access-Control-Allow-Headers", "content-type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var body struct {
+			Email string `json:"email"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		ctx := r.Context()
+		user, err := h.Store.FindUser(ctx, store.EmailHash(body.Email))
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		v, _, err := h.Store.GetVerification(ctx, user)
+		if err != nil || v.CodeHash == "" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		next := v
+		next.ExpiresAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+		// Sent long enough ago that a resend is allowed at once.
+		next.SentAt = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+		if err := h.Store.SetVerification(ctx, user, v, next); err != nil {
+			http.Error(w, "conflict", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", *origin)
@@ -60,7 +135,7 @@ func main() {
 			hash := api.EmailHash(email)
 			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
-					Claims: map[string]string{"sub": hash[:32], "email": email, "origin_jti": "local-" + hash[32:48]},
+					Claims: map[string]string{"sub": localUser(email), "email": email, "origin_jti": "local-" + hash[32:48]},
 				},
 			}
 		}

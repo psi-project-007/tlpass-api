@@ -79,12 +79,16 @@ func (h *Handler) createProfile(ctx context.Context, req request, user string) r
 		Slots:                body.Slots,
 		RecoveryVerifierHash: hex.EncodeToString(sum[:]),
 		Settings:             store.DefaultSettings,
-		// Email verification (TLP-002) is deferred for the demo (DEC-024).
-		EmailVerifiedAt: now,
-		CreatedAt:       now,
+		// emailVerifiedAt is set only by POST /verify-email (TLP-002); until then entry
+		// writes are refused (TPASS-180 AC3).
+		CreatedAt: now,
 	})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "profile_exists")
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		// No live sign-up: the account was never created here, or the cleanup removed it.
+		return errorResponse(http.StatusNotFound, "signup_not_found")
 	}
 	if err != nil {
 		return internal(err)

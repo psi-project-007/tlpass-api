@@ -14,6 +14,8 @@ type Memory struct {
 	profiles  map[string]Profile
 	items     map[string]map[string]Item
 	sessions  map[string]Session // user id + "/" + session id
+	verify    map[string]memVerify
+	testCodes map[string]testCode
 }
 
 // NewMemory returns an empty in-memory store.
@@ -24,6 +26,8 @@ func NewMemory() *Memory {
 		profiles:  map[string]Profile{},
 		items:     map[string]map[string]Item{},
 		sessions:  map[string]Session{},
+		verify:    map[string]memVerify{},
+		testCodes: map[string]testCode{},
 	}
 }
 
@@ -47,7 +51,7 @@ func (m *Memory) GetProfile(_ context.Context, userID string) (Profile, error) {
 	return p, nil
 }
 
-func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, _ string) error {
+func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, createdAt string, v Verification) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.profiles[userID]; ok {
@@ -57,6 +61,7 @@ func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, _ string) er
 		return ErrExists
 	}
 	m.signups[userID] = emailHash
+	m.verify[userID] = memVerify{v: v, createdAt: createdAt, emailHash: emailHash}
 	return nil
 }
 
@@ -74,7 +79,13 @@ func (m *Memory) CreateProfile(_ context.Context, userID, emailHash string, p Pr
 	if _, ok := m.profiles[userID]; ok {
 		return ErrExists
 	}
+	// Only on a live sign-up record that still owns the email (TPASS-128).
+	r, ok := m.verify[userID]
+	if !ok || r.cleanupAt != "" || r.emailHash != emailHash {
+		return ErrNotFound
+	}
 	delete(m.signups, userID)
+	p.EmailVerifiedAt = m.verify[userID].verifiedAt
 	m.profiles[userID] = p
 	m.prelogins[emailHash] = p.KDF
 	return nil
@@ -113,6 +124,20 @@ func (m *Memory) ListItems(_ context.Context, userID string) ([]Item, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func (m *Memory) ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error) {
+	all, _ := m.ListItems(ctx, userID)
+	out := []Item{}
+	for _, it := range all {
+		if it.ID > after {
+			out = append(out, it)
+		}
+	}
+	if len(out) > limit {
+		return out[:limit], out[limit-1].ID, nil
+	}
+	return out, "", nil
 }
 
 func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error) {

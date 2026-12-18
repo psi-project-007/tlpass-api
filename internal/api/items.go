@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"regexp"
@@ -10,8 +11,8 @@ import (
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
-// maxData caps one encrypted entry (name, URL, username, password, notes, history).
-const maxData = 32 * 1024
+// maxData caps one encrypted entry (name, URL, username, password, notes) at 16 KB (TPASS-180).
+const maxData = 16 * 1024
 
 // trashDays is how long an entry stays in Trash before DynamoDB TTL purges it (TLP-029).
 const trashDays = 30
@@ -34,18 +35,58 @@ func (b itemBody) valid() bool {
 	return len(b.Data) <= maxData && envelope.MatchString(b.Data) && priorities[b.Priority] && err == nil
 }
 
-func (h *Handler) listItems(ctx context.Context, _ request, user string) response {
-	items, err := h.Store.ListItems(ctx, user)
+// pageSize caps one GET /items page; DynamoDB also stops a page at 1 MB (TPASS-186).
+const pageSize = 500
+
+// listItems returns one page of the caller's items. nextToken is opaque to the client
+// (base64url of the last item id); it is present while more items remain.
+func (h *Handler) listItems(ctx context.Context, req request, user string) response {
+	after := ""
+	if token := req.QueryStringParameters["nextToken"]; token != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || !itemID.Match(raw) {
+			return errorResponse(http.StatusBadRequest, "invalid_token")
+		}
+		after = string(raw)
+	}
+	limit := h.PageSize
+	if limit <= 0 {
+		limit = pageSize
+	}
+	items, next, err := h.Store.ListItemsPage(ctx, user, after, limit)
 	if err != nil {
 		return internal(err)
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"items": items})
+	body := map[string]any{"items": items}
+	if next != "" {
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString([]byte(next))
+	}
+	return jsonResponse(http.StatusOK, body)
+}
+
+// requireVerified refuses entry writes until the email is verified (TLP-002 guard,
+// TPASS-180 AC3): 403 email_unverified while the profile is missing or has no
+// emailVerifiedAt. It returns nil when the write may go ahead.
+func (h *Handler) requireVerified(ctx context.Context, user string) *response {
+	p, err := h.Store.GetProfile(ctx, user)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		res := internal(err)
+		return &res
+	}
+	if err != nil || p.EmailVerifiedAt == "" {
+		res := errorResponse(http.StatusForbidden, "email_unverified")
+		return &res
+	}
+	return nil
 }
 
 func (h *Handler) createItem(ctx context.Context, req request, user string) response {
 	var body itemBody
 	if !decode(req, &body) || !itemID.MatchString(body.ID) || !body.valid() {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
 	}
 	it := store.Item{
 		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
@@ -84,6 +125,9 @@ func (h *Handler) updateItem(ctx context.Context, req request, user string) resp
 		body.Version < 1 || !body.valid() {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
 	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	cur, err := h.Store.GetItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_found")
@@ -101,6 +145,9 @@ func (h *Handler) moveTrash(ctx context.Context, req request, user string, toTra
 	id := req.PathParameters["id"]
 	if !itemID.MatchString(id) {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
+	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
 	}
 	cur, err := h.Store.GetItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -132,6 +179,9 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 	if !itemID.MatchString(id) {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
 	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	err := h.Store.DeleteItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_in_trash")
@@ -143,6 +193,9 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 }
 
 func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) response {
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	items, err := h.Store.ListItems(ctx, user)
 	if err != nil {
 		return internal(err)
