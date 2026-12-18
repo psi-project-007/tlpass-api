@@ -293,7 +293,7 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 	if res := h.requireVerified(ctx, user); res != nil {
 		return *res
 	}
-	err := h.Store.DeleteItem(ctx, user, id)
+	err := h.deleteEntry(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_in_trash")
 	}
@@ -301,6 +301,16 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+// deleteEntry deletes an entry in Trash for good. The record it leaves for sync is stamped
+// now and written under the same deadline as saves, so it cannot land behind a sync cursor.
+func (h *Handler) deleteEntry(ctx context.Context, user, id string) error {
+	at := h.stamp()
+	_, err := writeEntry(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, h.Store.DeleteItem(ctx, user, id, at)
+	})
+	return err
 }
 
 func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) response {
@@ -315,7 +325,7 @@ func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) respon
 		if it.DeletedAt == "" {
 			continue
 		}
-		if err := h.Store.DeleteItem(ctx, user, it.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if err := h.deleteEntry(ctx, user, it.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return internal(err)
 		}
 	}

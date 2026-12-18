@@ -64,6 +64,9 @@ type Item struct {
 	PurgeAt       string `json:"purgeAt,omitempty" dynamodbav:"purgeAt,omitempty"`
 	Version       int    `json:"version" dynamodbav:"version"`
 	UpdatedAt     string `json:"updatedAt" dynamodbav:"updatedAt"`
+	// Gone marks a permanent delete in a sync answer (GET /items?since=): only id and
+	// updatedAt are set. It comes from the GONE#<id> record DeleteItem leaves (TLP-033).
+	Gone bool `json:"gone,omitempty" dynamodbav:"-"`
 }
 
 // Session is one sign-in (SK = SESSION#<origin_jti>), recorded by POST /sessions (TLP-009).
@@ -123,8 +126,9 @@ type Store interface {
 	// UpdateItem replaces the item only if its stored version is it.Version-1.
 	// On a version mismatch it returns ErrConflict and the stored item.
 	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
-	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
-	DeleteItem(ctx context.Context, userID, itemID string) error
+	// DeleteItem deletes an item that is in Trash and leaves a GONE#<id> record stamped at, so
+	// sync tells other sessions (it expires after GoneTTL); ErrNotFound if not in Trash.
+	DeleteItem(ctx context.Context, userID, itemID, at string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error

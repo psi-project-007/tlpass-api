@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,7 +34,13 @@ const (
 	preloginSK    = "PRELOGIN"
 	itemPrefix    = "ITEM#"
 	sessionPrefix = "SESSION#"
+	// gonePrefix keys the record a permanent delete leaves for sync (TLP-033).
+	gonePrefix = "GONE#"
 )
+
+// GoneTTL is how long the record of a permanent delete is kept. A session that has not
+// polled for that long loads the full list on its next unlock anyway.
+const GoneTTL = 30 * 24 * time.Hour
 
 func userPK(userID string) string     { return "USER#" + userID }
 func emailPK(emailHash string) string { return "EMAIL#" + emailHash }
@@ -296,7 +303,8 @@ func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit 
 
 // ListItemsSince queries LSI1 (sort key updatedAt) in the user's partition for updatedAt
 // strictly after since (sinceRangesFor), so a quiet poll reads no item at all (TPASS-212 AC3). Only ITEM# records
-// are kept; other records of the user that carry an updatedAt are filtered out. limit caps the
+// and the GONE# records of permanent deletes are kept (as Gone items); other records of the
+// user that carry an updatedAt are filtered out. limit caps the
 // records read per page, which keeps a response under Lambda's 6 MB.
 func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) ([]Item, *SincePos, error) {
 	r, err := sinceRangesFor(since)
@@ -312,10 +320,11 @@ func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string, after
 		in := &dynamodb.QueryInput{
 			TableName:        &d.Table,
 			IndexName:        aws.String("LSI1"),
-			FilterExpression: aws.String("begins_with(SK, :sk)"),
+			FilterExpression: aws.String("begins_with(SK, :sk) OR begins_with(SK, :gone)"),
 			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":pk": &types.AttributeValueMemberS{Value: pk},
-				":sk": &types.AttributeValueMemberS{Value: itemPrefix},
+				":pk":   &types.AttributeValueMemberS{Value: pk},
+				":sk":   &types.AttributeValueMemberS{Value: itemPrefix},
+				":gone": &types.AttributeValueMemberS{Value: gonePrefix},
 			},
 			ConsistentRead: aws.Bool(true),
 			Limit:          aws.Int32(int32(limit - len(out))),
@@ -341,6 +350,14 @@ func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string, after
 			return nil, nil, err
 		}
 		for _, av := range res.Items {
+			if sk, _ := av["SK"].(*types.AttributeValueMemberS); sk != nil && strings.HasPrefix(sk.Value, gonePrefix) {
+				u, _ := av["updatedAt"].(*types.AttributeValueMemberS)
+				if u == nil {
+					return nil, nil, errors.New("GONE record without updatedAt")
+				}
+				out = append(out, Item{ID: strings.TrimPrefix(sk.Value, gonePrefix), UpdatedAt: u.Value, Gone: true})
+				continue
+			}
 			it, err := itemFrom(av)
 			if err != nil {
 				return nil, nil, err
@@ -434,11 +451,26 @@ func (d *Dynamo) UpdateItem(ctx context.Context, userID string, it Item) (Item, 
 	return it, nil
 }
 
-func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID string) error {
-	_, err := d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName:           &d.Table,
-		Key:                 key(userPK(userID), itemPrefix+itemID),
-		ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID, at string) error {
+	stamp, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Delete: &types.Delete{
+				TableName:           &d.Table,
+				Key:                 key(userPK(userID), itemPrefix+itemID),
+				ConditionExpression: aws.String("attribute_exists(deletedAt)"),
+			}},
+			{Put: &types.Put{
+				TableName: &d.Table,
+				Item: withKey(map[string]types.AttributeValue{
+					"updatedAt": &types.AttributeValueMemberS{Value: at},
+					"ttl":       &types.AttributeValueMemberN{Value: strconv.FormatInt(stamp.Add(GoneTTL).Unix(), 10)},
+				}, userPK(userID), gonePrefix+itemID),
+			}},
+		},
 	})
 	if isConditionFailed(err) {
 		return ErrNotFound

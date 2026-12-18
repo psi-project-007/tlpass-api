@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -134,6 +135,69 @@ func TestListItemsSinceWholeSecondEntries(t *testing.T) {
 						t.Errorf("limit %d since %s: %s, want %s", limit, since, got, want)
 					}
 				}
+			}
+		})
+	}
+}
+
+// TLP-033 / web #40 review: a permanent delete leaves a GONE#<id> record that ListItemsSince
+// returns as a Gone item in updatedAt order, also across pages, while the full list and
+// GetItem no longer have the entry.
+func TestListItemsSinceReturnsPermanentDeletes(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			at := func(id, updated string) Item {
+				return Item{ID: id, Data: "v1.x", Priority: "low", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: updated}
+			}
+			for _, it := range []Item{at("a", "2026-12-09T10:00:00.000000Z"), at("b", "2026-12-09T10:00:01.000000Z")} {
+				if err := s.CreateItem(ctx, "g1", it); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.DeleteItem(ctx, "g1", "a", "2026-12-09T10:00:02.000000Z"); err != ErrNotFound {
+				t.Fatalf("delete outside Trash: %v", err)
+			}
+			trashed := at("a", "2026-12-09T10:00:02.000000Z")
+			trashed.Version, trashed.DeletedAt, trashed.PurgeAt = 2, "2026-12-09T10:00:02Z", "2027-01-08T10:00:02Z"
+			if _, err := s.UpdateItem(ctx, "g1", trashed); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteItem(ctx, "g1", "a", "2026-12-09T10:00:03.000000Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateItem(ctx, "g1", at("c", "2026-12-09T10:00:04.000000Z")); err != nil {
+				t.Fatal(err)
+			}
+			for _, limit := range []int{100, 1} {
+				var got []string
+				var after *SincePos
+				for pages := 0; pages < 10; pages++ {
+					items, next, err := s.ListItemsSince(ctx, "g1", "2026-12-09T10:00:00.500000Z", after, limit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, it := range items {
+						if it.Gone && (it.Data != "" || it.Version != 0) {
+							t.Fatalf("gone item carries entry fields: %+v", it)
+						}
+						got = append(got, fmt.Sprintf("%s:%v@%s", it.ID, it.Gone, it.UpdatedAt[17:19]))
+					}
+					if next == nil {
+						break
+					}
+					after = next
+				}
+				if want := "b:false@01,a:true@03,c:false@04"; strings.Join(got, ",") != want {
+					t.Fatalf("limit %d: %s, want %s", limit, strings.Join(got, ","), want)
+				}
+			}
+			list, _ := s.ListItems(ctx, "g1")
+			if len(list) != 2 {
+				t.Fatalf("full list %+v", list)
+			}
+			if _, err := s.GetItem(ctx, "g1", "a"); err != ErrNotFound {
+				t.Fatalf("get deleted: %v", err)
 			}
 		})
 	}

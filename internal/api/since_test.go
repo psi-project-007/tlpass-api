@@ -253,3 +253,48 @@ func TestEntryWritesHaveADeadline(t *testing.T) {
 		t.Errorf("took %v", took)
 	}
 }
+
+// TLP-033 / web #40 review: Delete for good and Empty Trash reach other sessions as
+// {"id", "updatedAt", "gone": true} in the sync answer, with no entry data.
+func TestSyncReportsPermanentDeletes(t *testing.T) {
+	h := newVerifiedHandler(t)
+	clock := fixedNow
+	h.Now = func() time.Time { return clock }
+	ids := []string{"00000000-0000-4000-8000-000000000201", "00000000-0000-4000-8000-000000000202"}
+	for _, id := range ids {
+		if s, _ := call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims); s != http.StatusCreated {
+			t.Fatalf("create %s: %d", id, s)
+		}
+		clock = clock.Add(time.Second)
+		if s, body := call(t, h, "POST /items/{id}/trash", "", map[string]string{"id": id}, userClaims); s != http.StatusOK {
+			t.Fatalf("trash %s: %d %v", id, s, body)
+		}
+	}
+	cursor := fixedNow.Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+	clock = fixedNow.Add(10 * time.Second)
+	if s, _ := call(t, h, "DELETE /items/{id}", "", map[string]string{"id": ids[0]}, userClaims); s != http.StatusNoContent {
+		t.Fatalf("delete: %d", s)
+	}
+	clock = clock.Add(time.Second)
+	if s, _ := call(t, h, "DELETE /items/trash", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("empty trash: %d", s)
+	}
+	clock = clock.Add(time.Minute)
+	s, body := call(t, h, "GET /items?since="+url.QueryEscape(cursor), "", nil, userClaims)
+	if s != http.StatusOK {
+		t.Fatalf("since: %d %v", s, body)
+	}
+	items := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items %v", items)
+	}
+	for i, it := range items {
+		m := it.(map[string]any)
+		if m["id"] != ids[i] || m["gone"] != true || m["data"] != "" || m["updatedAt"] == "" {
+			t.Fatalf("item %d: %v", i, m)
+		}
+	}
+	if s, body := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK || len(body["items"].([]any)) != 0 {
+		t.Fatalf("full list: %d %v", s, body)
+	}
+}
