@@ -40,6 +40,8 @@ func newAttempt() string { return fmt.Sprintf("attempt-%08d", attempts.Add(1)) }
 
 func attemptBody(id string) string { return `{"attempt":"` + id + `"}` }
 
+func resetBody(id string) string { return `{"reset":"` + id + `"}` }
+
 func wrongUnlock(t *testing.T, h *Handler) (int, map[string]any) {
 	t.Helper()
 	return call(t, h, "POST /unlock/failed", attemptBody(newAttempt()), nil, unlockClaims)
@@ -102,7 +104,7 @@ func TestRightUnlockResetsTheCount(t *testing.T) {
 		if p, _ := h.Store.GetProfile(context.Background(), userA); p.Lockout.WrongUnlock != MaxWrongUnlocks-1 {
 			t.Fatalf("count %d", p.Lockout.WrongUnlock)
 		}
-		if status, body := call(t, h, "POST /unlock/succeeded", "", nil, unlockClaims); status != http.StatusNoContent {
+		if status, body := call(t, h, "POST /unlock/succeeded", resetBody(newAttempt()), nil, unlockClaims); status != http.StatusNoContent {
 			t.Fatalf("succeeded: %d %v", status, body)
 		}
 		if p, _ := h.Store.GetProfile(context.Background(), userA); p.Lockout.WrongUnlock != 0 {
@@ -231,8 +233,32 @@ func TestResentWrongUnlockIsCountedOnce(t *testing.T) {
 		t.Fatalf("notice after 4 attempts: %v", m.to)
 	}
 	// After a reset the ids are forgotten, so the count starts again.
-	call(t, h, "POST /unlock/succeeded", "", nil, unlockClaims)
+	call(t, h, "POST /unlock/succeeded", resetBody(newAttempt()), nil, unlockClaims)
 	if _, res := call(t, h, "POST /unlock/failed", attemptBody(first), nil, unlockClaims); res["attemptsLeft"] != float64(4) {
 		t.Fatalf("after reset: %v", res)
+	}
+}
+
+// A right password's reset sent again because its answer was lost does not clear the wrong
+// passwords entered after it (in another tab), and a reset needs an id.
+func TestResentResetIsAppliedOnce(t *testing.T) {
+	h, _ := newUnlockHandler(t)
+	for _, body := range []string{"", `{}`, `{"reset":"short"}`, `{"reset":"has spaces in it"}`} {
+		if status, res := call(t, h, "POST /unlock/succeeded", body, nil, unlockClaims); status != http.StatusBadRequest || res["error"] != "invalid_reset" {
+			t.Fatalf("body %q: %d %v", body, status, res)
+		}
+	}
+	reset := newAttempt()
+	if status, _ := call(t, h, "POST /unlock/succeeded", resetBody(reset), nil, unlockClaims); status != http.StatusNoContent {
+		t.Fatalf("reset: %d", status)
+	}
+	for i := 1; i < MaxWrongUnlocks; i++ {
+		wrongUnlock(t, h)
+	}
+	if status, _ := call(t, h, "POST /unlock/succeeded", resetBody(reset), nil, unlockClaims); status != http.StatusNoContent {
+		t.Fatalf("resent reset: %d", status)
+	}
+	if _, res := wrongUnlock(t, h); res["ended"] != true {
+		t.Fatalf("5th wrong password after a resent reset: %v", res)
 	}
 }

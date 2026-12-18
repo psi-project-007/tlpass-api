@@ -61,7 +61,8 @@ func (h *Handler) unlockFailed(ctx context.Context, req request, user string) re
 	// passwords at once) just resets the count.
 	err = h.Store.EndWrongUnlocks(ctx, user, claim(req, "origin_jti"))
 	if errors.Is(err, store.ErrNotFound) {
-		if err := h.Store.ResetWrongUnlock(ctx, user); err != nil {
+		// Named by the attempt, so this reset too is applied once.
+		if err := h.Store.ResetWrongUnlock(ctx, user, "ended-"+body.Attempt, h.Now()); err != nil {
 			return internal(err)
 		}
 		return jsonResponse(http.StatusOK, unlockResult{Ended: true})
@@ -95,8 +96,16 @@ func (h *Handler) notify(ctx context.Context, email, subject, text string) error
 }
 
 // unlockSucceeded resets the count after a right master password (POST /unlock/succeeded).
-func (h *Handler) unlockSucceeded(ctx context.Context, _ request, user string) response {
-	if err := h.Store.ResetWrongUnlock(ctx, user); err != nil {
+// The body names the reset, {"reset": id}: a reset sent again because its answer was lost
+// changes nothing, so it cannot clear wrong passwords counted after it.
+func (h *Handler) unlockSucceeded(ctx context.Context, req request, user string) response {
+	var body struct {
+		Reset string `json:"reset"`
+	}
+	if json.Unmarshal([]byte(req.Body), &body) != nil || !attemptID.MatchString(body.Reset) {
+		return errorResponse(http.StatusBadRequest, "invalid_reset")
+	}
+	if err := h.Store.ResetWrongUnlock(ctx, user, body.Reset, h.Now()); err != nil {
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}

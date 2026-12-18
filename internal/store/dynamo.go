@@ -286,18 +286,55 @@ func (d *Dynamo) addWrongUnlock(ctx context.Context, userID, attempt string) (in
 	return out.Lockout.WrongUnlock, nil
 }
 
-// ResetWrongUnlock sets lockout.wrongUnlock to 0 and forgets the counted attempt ids; other
-// lockout counters stay.
-func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID string) error {
-	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                 &d.Table,
-		Key:                       key(userPK(userID), profileSK),
-		UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
-		ConditionExpression:       aws.String("attribute_exists(lockout)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+// UnlockResetTTL is how long an applied wrong-unlock reset id is remembered. The portal sends
+// a reset again only from the page that made it, before that page's next wrong password.
+const UnlockResetTTL = 24 * time.Hour
+
+// unlockResetPrefix starts the sort key of the record of an applied reset. It has no sync
+// index attributes and no ITEM# prefix, so entry lists and sync never see it.
+const unlockResetPrefix = "UNLOCKRESET#"
+
+// ResetWrongUnlock puts the reset's record and sets lockout.wrongUnlock to 0 in one
+// transaction; a record that is already there means this reset was applied before, and
+// nothing changes. Other lockout counters stay.
+func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
+	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
+	if err != nil {
+		return err
+	}
+	marker := &types.Put{
+		TableName:           &d.Table,
+		Item:                withKey(map[string]types.AttributeValue{"ttl": ttl}, userPK(userID), unlockResetPrefix+reset),
+		ConditionExpression: aws.String("attribute_not_exists(PK)"),
+	}
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Put: marker},
+			{Update: &types.Update{
+				TableName:                 &d.Table,
+				Key:                       key(userPK(userID), profileSK),
+				UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
+				ConditionExpression:       aws.String("attribute_exists(lockout)"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+			}},
+		},
 	})
-	if isConditionFailed(err) {
-		return nil
+	var tce *types.TransactionCanceledException
+	if !errors.As(err, &tce) {
+		return err
+	}
+	reasons := tce.CancellationReasons
+	if len(reasons) == 2 && aws.ToString(reasons[0].Code) == "ConditionalCheckFailed" {
+		return nil // applied before
+	}
+	if len(reasons) == 2 && aws.ToString(reasons[1].Code) == "ConditionalCheckFailed" {
+		// No count to clear (no profile, or one from before TLP-018): remember the reset only.
+		_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName: marker.TableName, Item: marker.Item, ConditionExpression: marker.ConditionExpression,
+		})
+		if isConditionFailed(err) {
+			return nil
+		}
 	}
 	return err
 }

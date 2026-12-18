@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"time"
 )
 
 var (
@@ -125,8 +126,11 @@ type Store interface {
 	// and returns the new count (TLP-018). An id already counted since the last reset changes
 	// nothing and returns the current count. ErrNotFound if the vault is not set up.
 	AddWrongUnlock(ctx context.Context, userID, attempt string) (int, error)
-	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
-	ResetWrongUnlock(ctx context.Context, userID string) error
+	// ResetWrongUnlock sets lockout.wrongUnlock to 0 for a right master password, named by its
+	// reset id. A reset id already applied changes nothing, so a reset sent again because its
+	// answer was lost cannot clear failures counted after it. The id is kept until
+	// at + UnlockResetTTL. A profile without a count is left as it is.
+	ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error
 	// EndWrongUnlocks resets the count and deletes the session together, all or nothing:
 	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
 	// already gone (another request ended it) or there is no profile.
