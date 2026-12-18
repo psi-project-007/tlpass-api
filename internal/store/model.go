@@ -113,9 +113,9 @@ type Store interface {
 	// in id order, and the id to continue after ("" on the last page).
 	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
 	// ListItemsSince returns up to limit items, Trash included, whose updatedAt is strictly
-	// after since, oldest change first, for sync (TLP-033). after continues a page (nil for
-	// the first); next is nil on the last page. Times compare as strings, so since must use the
-	// same layout as updatedAt (TimeLayout).
+	// after since (TimeLayout), oldest change first, for sync (TLP-033). Whole-second updatedAt
+	// values from before TimeLayout compare by time too. after continues a page (nil for the
+	// first); next is nil on the last page.
 	ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) (items []Item, next *SincePos, err error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.

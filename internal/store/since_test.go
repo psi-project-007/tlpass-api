@@ -80,3 +80,61 @@ func TestListItemsSinceContract(t *testing.T) {
 		})
 	}
 }
+
+// Whole-second updatedAt values (before TPASS-212) compare by time in both stores, in pages of
+// any size: strictly after 10:00:05.000000 keeps a microsecond save later in that second and
+// drops the whole-second entry of that second.
+func TestListItemsSinceWholeSecondEntries(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			at := func(id, updated string) Item {
+				return Item{ID: id, Data: "v1.x", Priority: "low", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: updated}
+			}
+			for _, it := range []Item{
+				at("a", "2026-12-09T10:00:05Z"),
+				at("b", "2026-12-09T10:00:05.300000Z"),
+				at("c", "2026-12-09T10:00:05.999999Z"),
+				at("d", "2026-12-09T10:00:06Z"),
+				at("e", "2026-12-09T10:00:06.100000Z"),
+			} {
+				if err := s.CreateItem(ctx, "u3", it); err != nil {
+					t.Fatal(err)
+				}
+			}
+			all := func(since string, limit int) string {
+				var ids []string
+				var after *SincePos
+				for pages := 0; pages < 10; pages++ {
+					items, next, err := s.ListItemsSince(ctx, "u3", since, after, limit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, it := range items {
+						ids = append(ids, it.ID)
+					}
+					if next == nil {
+						return strings.Join(ids, ",")
+					}
+					after = next
+				}
+				t.Fatal("no last page")
+				return ""
+			}
+			for _, limit := range []int{100, 1, 2} {
+				for since, want := range map[string]string{
+					"2026-12-09T10:00:04.000000Z": "b,c,a,e,d",
+					"2026-12-09T10:00:05.000000Z": "b,c,e,d",
+					"2026-12-09T10:00:05.300000Z": "c,e,d",
+					"2026-12-09T10:00:05.999999Z": "e,d",
+					"2026-12-09T10:00:06.000000Z": "e",
+					"2026-12-09T10:00:06.100000Z": "",
+				} {
+					if got := all(since, limit); got != want {
+						t.Errorf("limit %d since %s: %s, want %s", limit, since, got, want)
+					}
+				}
+			}
+		})
+	}
+}

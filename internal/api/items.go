@@ -90,17 +90,11 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, "invalid_since")
 	}
-	// A whole-second UTC time is kept as written: entries saved before microsecond times
-	// (TPASS-212) store updatedAt in that layout, and such a cursor must compare equal to the
-	// entry it came from, or the entry would come back on every poll.
-	since := raw
-	if !wholeSecond.MatchString(raw) {
-		since = t.UTC().Format(store.TimeLayout)
-	}
+	since := t.UTC().Format(store.TimeLayout)
 	var tok sinceToken
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
 		b, err := base64.RawURLEncoding.DecodeString(token)
-		if err != nil || json.Unmarshal(b, &tok) != nil || tok.UpdatedAt <= since || tok.SK == "" || tok.Watermark == "" {
+		if err != nil || json.Unmarshal(b, &tok) != nil || tok.UpdatedAt == "" || tok.Watermark == "" {
 			return errorResponse(http.StatusBadRequest, "invalid_token")
 		}
 	} else {
@@ -110,7 +104,7 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 		tok.Watermark = h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
 	}
 	var after *store.SincePos
-	if tok.SK != "" {
+	if tok.UpdatedAt != "" {
 		after = &tok.SincePos
 	}
 	items, next, err := h.Store.ListItemsSince(ctx, user, since, after, sincePageSize)
@@ -125,12 +119,16 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	}
 	// The newest change seen over all pages: this page is in updatedAt order and starts after
 	// the page token.
+	// Compared and returned in TimeLayout: a whole-second updatedAt from before it becomes the
+	// same time in TimeLayout, which the next poll's ranges treat by time.
 	seen := since
 	if after != nil {
-		seen = after.UpdatedAt
+		seen = asLayout(after.UpdatedAt, seen)
 	}
-	if n := len(items); n > 0 && items[n-1].UpdatedAt > seen {
-		seen = items[n-1].UpdatedAt
+	if n := len(items); n > 0 {
+		if u := asLayout(items[n-1].UpdatedAt, seen); u > seen {
+			seen = u
+		}
 	}
 	cursor := tok.Watermark
 	if seen < cursor {
@@ -143,8 +141,14 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	return jsonResponse(http.StatusOK, body)
 }
 
-// wholeSecond is an RFC 3339 UTC time without fractions, the updatedAt layout before TPASS-212.
-var wholeSecond = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`)
+// asLayout is an updatedAt in store.TimeLayout, or fallback if it does not parse.
+func asLayout(u, fallback string) string {
+	t, err := time.Parse(time.RFC3339Nano, u)
+	if err != nil {
+		return fallback
+	}
+	return t.UTC().Format(store.TimeLayout)
+}
 
 // sinceToken is a sync page token: where the last page stopped, and the watermark set before
 // the first page.

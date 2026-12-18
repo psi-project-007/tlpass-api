@@ -181,28 +181,48 @@ func TestListItemsSinceKeepsTheFirstPageWatermark(t *testing.T) {
 	}
 }
 
-// Entries saved before microsecond times keep a whole-second updatedAt. A cursor taken from one
-// is kept as written, so a quiet poll with it reads nothing.
+// Entries saved before microsecond times keep a whole-second updatedAt, which sorts after every
+// microsecond time of its second. Sync compares by time all the same: a later microsecond save
+// in the same second is found, the whole-second entry is not read again, and a quiet poll with
+// the returned cursor, or with the old whole-second one, reads nothing.
 func TestListItemsSinceWithSecondPrecisionEntries(t *testing.T) {
 	h := newVerifiedHandler(t)
 	h.Now = func() time.Time { return fixedNow.Add(time.Hour) }
-	for i, at := range []string{"2026-12-09T11:00:00Z", "2026-12-09T11:30:00Z"} {
-		it := store.Item{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Data: blob, Priority: "low", LastChangedAt: at, Version: 1, UpdatedAt: at}
+	for i, at := range []string{"2026-12-09T11:00:00Z", "2026-12-09T11:00:00.500000Z", "2026-12-09T11:30:00Z"} {
+		it := store.Item{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Data: blob, Priority: "low", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: at}
 		if err := h.Store.CreateItem(context.Background(), userA, it); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, body := call(t, h, "GET /items?since=2026-12-09T10:00:00Z", "", nil, userClaims)
-	if len(body["items"].([]any)) != 2 || body["cursor"] != "2026-12-09T11:30:00Z" {
-		t.Fatalf("first poll: %v", body)
+	poll := func(since string) (string, string) {
+		t.Helper()
+		_, body := call(t, h, "GET /items?since="+url.QueryEscape(since), "", nil, userClaims)
+		var ids []string
+		for _, it := range body["items"].([]any) {
+			id := it.(map[string]any)["id"].(string)
+			ids = append(ids, id[len(id)-1:])
+		}
+		c, _ := body["cursor"].(string)
+		return strings.Join(ids, ","), c
 	}
-	for i := 0; i < 3; i++ {
-		_, body = call(t, h, "GET /items?since=2026-12-09T11:30:00Z", "", nil, userClaims)
-		if len(body["items"].([]any)) != 0 || body["cursor"] != "2026-12-09T11:30:00Z" {
-			t.Fatalf("quiet poll %d: %v", i, body)
+	// In sort-key order: the microsecond time sorts before the whole-second one of its second.
+	if got, cursor := poll("2026-12-09T10:00:00Z"); got != "1,0,2" || cursor != "2026-12-09T11:30:00.000000Z" {
+		t.Fatalf("first poll: %s %s", got, cursor)
+	}
+	// Strictly after 11:00:00: the save at 11:00:00.5 and the later one, not the 11:00:00 entry.
+	for _, since := range []string{"2026-12-09T11:00:00Z", "2026-12-09T11:00:00.000000Z"} {
+		if got, _ := poll(since); got != "1,2" {
+			t.Errorf("since %s: %s", since, got)
 		}
 	}
-	if _, body = call(t, h, "GET /items?since=2026-12-09T11:00:00Z", "", nil, userClaims); len(body["items"].([]any)) != 1 {
-		t.Errorf("after the first: %v", body)
+	if got, _ := poll("2026-12-09T11:00:00.500000Z"); got != "2" {
+		t.Errorf("after the microsecond save: %s", got)
+	}
+	for _, cursor := range []string{"2026-12-09T11:30:00.000000Z", "2026-12-09T11:30:00Z", "2026-12-09T11:30:00.999999Z"} {
+		for i := 0; i < 3; i++ {
+			if got, next := poll(cursor); got != "" || next != "2026-12-09T11:30:00.000000Z" && next != "2026-12-09T11:30:00.999999Z" {
+				t.Fatalf("quiet poll %s: %q %s", cursor, got, next)
+			}
+		}
 	}
 }

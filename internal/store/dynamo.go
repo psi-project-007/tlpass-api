@@ -294,54 +294,76 @@ func (d *Dynamo) ListItemsPage(ctx context.Context, userID, after string, limit 
 	return out, next, nil
 }
 
-// ListItemsSince queries LSI1 (sort key updatedAt) in the user's partition with a strict
-// updatedAt > since, so a quiet poll reads no item at all (TPASS-212 AC3). Only ITEM# records
+// ListItemsSince queries LSI1 (sort key updatedAt) in the user's partition for updatedAt
+// strictly after since (sinceRangesFor), so a quiet poll reads no item at all (TPASS-212 AC3). Only ITEM# records
 // are kept; other records of the user that carry an updatedAt are filtered out. limit caps the
 // records read per page, which keeps a response under Lambda's 6 MB.
 func (d *Dynamo) ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) ([]Item, *SincePos, error) {
-	pk := userPK(userID)
-	in := &dynamodb.QueryInput{
-		TableName:              &d.Table,
-		IndexName:              aws.String("LSI1"),
-		KeyConditionExpression: aws.String("PK = :pk AND updatedAt > :since"),
-		FilterExpression:       aws.String("begins_with(SK, :sk)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":pk":    &types.AttributeValueMemberS{Value: pk},
-			":since": &types.AttributeValueMemberS{Value: since},
-			":sk":    &types.AttributeValueMemberS{Value: itemPrefix},
-		},
-		ConsistentRead: aws.Bool(true),
-		Limit:          aws.Int32(int32(limit)),
-	}
-	if after != nil {
-		// The partition comes from the caller, never from the token.
-		in.ExclusiveStartKey = map[string]types.AttributeValue{
-			"PK":        &types.AttributeValueMemberS{Value: pk},
-			"SK":        &types.AttributeValueMemberS{Value: after.SK},
-			"updatedAt": &types.AttributeValueMemberS{Value: after.UpdatedAt},
-		}
-	}
-	res, err := d.DB.Query(ctx, in)
+	r, err := sinceRangesFor(since)
 	if err != nil {
 		return nil, nil, err
 	}
+	pk := userPK(userID)
 	out := []Item{}
-	for _, av := range res.Items {
-		it, err := itemFrom(av)
+	// Which range to read, and where in it: a position up to r.hi is in the same-second range;
+	// one with no SK starts the later range.
+	inFirst := r.first && (after == nil || after.UpdatedAt <= r.hi)
+	for {
+		in := &dynamodb.QueryInput{
+			TableName:        &d.Table,
+			IndexName:        aws.String("LSI1"),
+			FilterExpression: aws.String("begins_with(SK, :sk)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":pk": &types.AttributeValueMemberS{Value: pk},
+				":sk": &types.AttributeValueMemberS{Value: itemPrefix},
+			},
+			ConsistentRead: aws.Bool(true),
+			Limit:          aws.Int32(int32(limit - len(out))),
+		}
+		if inFirst {
+			in.KeyConditionExpression = aws.String("PK = :pk AND updatedAt BETWEEN :lo AND :hi")
+			in.ExpressionAttributeValues[":lo"] = &types.AttributeValueMemberS{Value: r.lo}
+			in.ExpressionAttributeValues[":hi"] = &types.AttributeValueMemberS{Value: r.hi}
+		} else {
+			in.KeyConditionExpression = aws.String("PK = :pk AND updatedAt > :later")
+			in.ExpressionAttributeValues[":later"] = &types.AttributeValueMemberS{Value: r.later}
+		}
+		if after != nil && after.SK != "" {
+			// The partition comes from the caller, never from the token.
+			in.ExclusiveStartKey = map[string]types.AttributeValue{
+				"PK":        &types.AttributeValueMemberS{Value: pk},
+				"SK":        &types.AttributeValueMemberS{Value: after.SK},
+				"updatedAt": &types.AttributeValueMemberS{Value: after.UpdatedAt},
+			}
+		}
+		res, err := d.DB.Query(ctx, in)
 		if err != nil {
 			return nil, nil, err
 		}
-		out = append(out, it)
+		for _, av := range res.Items {
+			it, err := itemFrom(av)
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, it)
+		}
+		if len(res.LastEvaluatedKey) > 0 {
+			sk, _ := res.LastEvaluatedKey["SK"].(*types.AttributeValueMemberS)
+			u, _ := res.LastEvaluatedKey["updatedAt"].(*types.AttributeValueMemberS)
+			if sk == nil || u == nil {
+				return nil, nil, errors.New("LSI1 page key without SK or updatedAt")
+			}
+			return out, &SincePos{UpdatedAt: u.Value, SK: sk.Value}, nil
+		}
+		if !inFirst {
+			return out, nil, nil
+		}
+		// The same-second range is done: go on to the later range.
+		inFirst, after = false, nil
+		if len(out) >= limit {
+			return out, &SincePos{UpdatedAt: r.later}, nil
+		}
 	}
-	if len(res.LastEvaluatedKey) == 0 {
-		return out, nil, nil
-	}
-	sk, _ := res.LastEvaluatedKey["SK"].(*types.AttributeValueMemberS)
-	u, _ := res.LastEvaluatedKey["updatedAt"].(*types.AttributeValueMemberS)
-	if sk == nil || u == nil {
-		return nil, nil, errors.New("LSI1 page key without SK or updatedAt")
-	}
-	return out, &SincePos{UpdatedAt: u.Value, SK: sk.Value}, nil
 }
 
 func (d *Dynamo) GetItem(ctx context.Context, userID, itemID string) (Item, error) {

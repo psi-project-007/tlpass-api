@@ -141,6 +141,10 @@ func (m *Memory) ListItemsPage(ctx context.Context, userID, after string, limit 
 }
 
 func (m *Memory) ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) ([]Item, *SincePos, error) {
+	r, err := sinceRangesFor(since)
+	if err != nil {
+		return nil, nil, err
+	}
 	all, _ := m.ListItems(ctx, userID)
 	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].UpdatedAt != all[j].UpdatedAt {
@@ -150,7 +154,7 @@ func (m *Memory) ListItemsSince(ctx context.Context, userID, since string, after
 	})
 	out := []Item{}
 	for _, it := range all {
-		if it.UpdatedAt <= since {
+		if !r.has(it.UpdatedAt) {
 			continue
 		}
 		if after != nil && (it.UpdatedAt < after.UpdatedAt || it.UpdatedAt == after.UpdatedAt && itemPrefix+it.ID <= after.SK) {
