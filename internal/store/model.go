@@ -64,6 +64,9 @@ type Item struct {
 	PurgeAt       string `json:"purgeAt,omitempty" dynamodbav:"purgeAt,omitempty"`
 	Version       int    `json:"version" dynamodbav:"version"`
 	UpdatedAt     string `json:"updatedAt" dynamodbav:"updatedAt"`
+	// Gone marks a permanent delete in a sync answer (GET /items?since=): only id and
+	// updatedAt are set. It comes from the GONE#<id> record DeleteItem leaves (TLP-033).
+	Gone bool `json:"gone,omitempty" dynamodbav:"-"`
 }
 
 // Session is one sign-in (SK = SESSION#<origin_jti>), recorded by POST /sessions (TLP-009).
@@ -80,6 +83,17 @@ type Session struct {
 }
 
 // Store is what the API handlers need. The DynamoDB implementation is Dynamo; tests use Memory.
+// TimeLayout is the layout of an item's updatedAt: UTC with microseconds and a fixed width,
+// so two saves in the same second differ and string order is time order (TPASS-212).
+const TimeLayout = "2006-01-02T15:04:05.000000Z"
+
+// SincePos is where a ListItemsSince page stopped: the updatedAt and sort key of its last
+// record read.
+type SincePos struct {
+	UpdatedAt string `json:"u"`
+	SK        string `json:"k"`
+}
+
 type Store interface {
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
 	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
@@ -101,14 +115,20 @@ type Store interface {
 	// ListItemsPage returns up to limit items after the item id `after` ("" for the first page),
 	// in id order, and the id to continue after ("" on the last page).
 	ListItemsPage(ctx context.Context, userID, after string, limit int) ([]Item, string, error)
+	// ListItemsSince returns up to limit items, Trash included, whose updatedAt is strictly
+	// after since (TimeLayout), oldest change first, for sync (TLP-033). Whole-second updatedAt
+	// values from before TimeLayout compare by time too. after continues a page (nil for the
+	// first); next is nil on the last page.
+	ListItemsSince(ctx context.Context, userID, since string, after *SincePos, limit int) (items []Item, next *SincePos, err error)
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
 	// UpdateItem replaces the item only if its stored version is it.Version-1.
 	// On a version mismatch it returns ErrConflict and the stored item.
 	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
-	// DeleteItem deletes an item that is in Trash; ErrNotFound otherwise.
-	DeleteItem(ctx context.Context, userID, itemID string) error
+	// DeleteItem deletes an item that is in Trash and leaves a GONE#<id> record stamped at, so
+	// sync tells other sessions (it expires after GoneTTL); ErrNotFound if not in Trash.
+	DeleteItem(ctx context.Context, userID, itemID, at string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error

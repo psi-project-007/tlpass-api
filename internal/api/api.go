@@ -124,6 +124,12 @@ func (h *Handler) now() string {
 	return h.Now().UTC().Format(time.RFC3339)
 }
 
+// stamp is an entry's updatedAt: microseconds, so saves in the same second stay apart for
+// sync (store.TimeLayout).
+func (h *Handler) stamp() string {
+	return h.Now().UTC().Format(store.TimeLayout)
+}
+
 // headers: no response may be cached by the browser or a proxy (TLP-016).
 var headers = map[string]string{
 	"Content-Type":  "application/json",
