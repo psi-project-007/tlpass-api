@@ -72,11 +72,25 @@ func (h *Handler) listItems(ctx context.Context, req request, user string) respo
 // under Lambda's 6 MB response limit.
 const sincePageSize = 100
 
+// itemWriteTimeout bounds an entry write, retries included, from the moment it is stamped: a
+// write that has not finished by then is abandoned and answered 500, so the browser saves
+// again with a new stamp.
+const itemWriteTimeout = time.Second
+
 // syncSettle is how far behind the server clock a sync cursor stays. A save stamps updatedAt
-// before its write lands, so one stamped a moment before a poll can land after it; a cursor no
-// later than now - syncSettle still finds it on the next poll. A poll more than syncSettle after
-// the last save reads nothing (TPASS-212 AC3).
-const syncSettle = 2 * time.Second
+// before its write lands, so one stamped a moment before a poll can land after it. Every write
+// lands within itemWriteTimeout of its stamp or not at all, so a cursor no later than
+// now - syncSettle still finds it on the next poll; the rest of the margin covers DynamoDB
+// finishing a request sent just before the deadline and clock differences between Lambdas.
+// A poll more than syncSettle after the last save reads nothing (TPASS-212 AC3).
+const syncSettle = 5 * time.Second
+
+// writeEntry runs an entry write under itemWriteTimeout.
+func writeEntry[T any](ctx context.Context, write func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, itemWriteTimeout)
+	defer cancel()
+	return write(ctx)
+}
 
 // listItemsSince answers GET /items?since=<cursor> for sync (TLP-033): the entries changed
 // strictly after since, Trash included, oldest change first. While more remain the answer has
@@ -185,7 +199,9 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 		ID: body.ID, Data: body.Data, Priority: body.Priority, LastChangedAt: body.LastChangedAt,
 		Version: 1, UpdatedAt: h.stamp(),
 	}
-	err := h.Store.CreateItem(ctx, user, it)
+	_, err := writeEntry(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, h.Store.CreateItem(ctx, user, it)
+	})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "item_exists")
 	}
@@ -199,7 +215,9 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 func (h *Handler) save(ctx context.Context, user string, it store.Item, from int) response {
 	it.Version = from + 1
 	it.UpdatedAt = h.stamp()
-	saved, err := h.Store.UpdateItem(ctx, user, it)
+	saved, err := writeEntry(ctx, func(ctx context.Context) (store.Item, error) {
+		return h.Store.UpdateItem(ctx, user, it)
+	})
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		return jsonResponse(http.StatusConflict, map[string]any{"error": "version_conflict", "item": saved})

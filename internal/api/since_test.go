@@ -52,7 +52,7 @@ func TestListItemsSince(t *testing.T) {
 		t.Fatalf("first poll: %v", got)
 	}
 	// The cursor stays syncSettle behind the clock while the save is that recent.
-	if cursor != "2026-12-09T11:59:58.000000Z" {
+	if cursor != "2026-12-09T11:59:55.000000Z" {
 		t.Fatalf("cursor %s", cursor)
 	}
 
@@ -168,7 +168,7 @@ func TestListItemsSinceKeepsTheFirstPageWatermark(t *testing.T) {
 	clock = fixedNow.Add(10 * time.Second)
 	_, last := call(t, h, "GET /items?since=2026-12-09T11:00:00Z&nextToken="+token, "", nil, userClaims)
 	cursor, _ := last["cursor"].(string)
-	if cursor != "2026-12-09T11:59:58.500000Z" {
+	if cursor != "2026-12-09T11:59:55.500000Z" {
 		t.Fatalf("cursor %q", cursor)
 	}
 	_, next := call(t, h, "GET /items?since="+url.QueryEscape(cursor), "", nil, userClaims)
@@ -224,5 +224,32 @@ func TestListItemsSinceWithSecondPrecisionEntries(t *testing.T) {
 				t.Fatalf("quiet poll %s: %q %s", cursor, got, next)
 			}
 		}
+	}
+}
+
+// slowStore holds entry writes until their context ends, like a DynamoDB call that never
+// answers.
+type slowStore struct{ store.Store }
+
+func (s slowStore) CreateItem(ctx context.Context, _ string, _ store.Item) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// An entry write that has not finished within itemWriteTimeout of its stamp is abandoned, so
+// no write can land later than the sync cursor allows for (syncSettle).
+func TestEntryWritesHaveADeadline(t *testing.T) {
+	if itemWriteTimeout >= syncSettle {
+		t.Fatalf("itemWriteTimeout %v must be well under syncSettle %v", itemWriteTimeout, syncSettle)
+	}
+	h := newVerifiedHandler(t)
+	h.Store = slowStore{h.Store}
+	start := time.Now()
+	s, _ := call(t, h, "POST /items", `{"id":"00000000-0000-4000-8000-000000000777","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims)
+	if s != http.StatusInternalServerError {
+		t.Errorf("status %d", s)
+	}
+	if took := time.Since(start); took < itemWriteTimeout || took > itemWriteTimeout+time.Second {
+		t.Errorf("took %v", took)
 	}
 }
