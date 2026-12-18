@@ -85,18 +85,33 @@ const syncSettle = 2 * time.Second
 // clock. An entry saved within syncSettle of a poll can come again on the next poll; clients
 // merge by version.
 func (h *Handler) listItemsSince(ctx context.Context, req request, user string) response {
-	t, err := time.Parse(time.RFC3339Nano, req.QueryStringParameters["since"])
+	raw := req.QueryStringParameters["since"]
+	t, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, "invalid_since")
 	}
-	since := t.UTC().Format(store.TimeLayout)
-	var after *store.SincePos
+	// A whole-second UTC time is kept as written: entries saved before microsecond times
+	// (TPASS-212) store updatedAt in that layout, and such a cursor must compare equal to the
+	// entry it came from, or the entry would come back on every poll.
+	since := raw
+	if !wholeSecond.MatchString(raw) {
+		since = t.UTC().Format(store.TimeLayout)
+	}
+	var tok sinceToken
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
-		raw, err := base64.RawURLEncoding.DecodeString(token)
-		after = &store.SincePos{}
-		if err != nil || json.Unmarshal(raw, after) != nil || after.UpdatedAt <= since || after.SK == "" {
+		b, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || json.Unmarshal(b, &tok) != nil || tok.UpdatedAt <= since || tok.SK == "" || tok.Watermark == "" {
 			return errorResponse(http.StatusBadRequest, "invalid_token")
 		}
+	} else {
+		// Set once, before the first page is read, and carried through the pages: a save that
+		// lands while later pages are read can sort before their position, so the final cursor
+		// must not pass what was safe when the reading began.
+		tok.Watermark = h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
+	}
+	var after *store.SincePos
+	if tok.SK != "" {
+		after = &tok.SincePos
 	}
 	items, next, err := h.Store.ListItemsSince(ctx, user, since, after, sincePageSize)
 	if err != nil {
@@ -104,8 +119,8 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	}
 	body := map[string]any{"items": items}
 	if next != nil {
-		raw, _ := json.Marshal(next)
-		body["nextToken"] = base64.RawURLEncoding.EncodeToString(raw)
+		b, _ := json.Marshal(sinceToken{SincePos: *next, Watermark: tok.Watermark})
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString(b)
 		return jsonResponse(http.StatusOK, body)
 	}
 	// The newest change seen over all pages: this page is in updatedAt order and starts after
@@ -117,7 +132,7 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	if n := len(items); n > 0 && items[n-1].UpdatedAt > seen {
 		seen = items[n-1].UpdatedAt
 	}
-	cursor := h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
+	cursor := tok.Watermark
 	if seen < cursor {
 		cursor = seen
 	}
@@ -126,6 +141,16 @@ func (h *Handler) listItemsSince(ctx context.Context, req request, user string) 
 	}
 	body["cursor"] = cursor
 	return jsonResponse(http.StatusOK, body)
+}
+
+// wholeSecond is an RFC 3339 UTC time without fractions, the updatedAt layout before TPASS-212.
+var wholeSecond = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`)
+
+// sinceToken is a sync page token: where the last page stopped, and the watermark set before
+// the first page.
+type sinceToken struct {
+	store.SincePos
+	Watermark string `json:"w"`
 }
 
 // requireVerified refuses entry writes until the email is verified (TLP-002 guard,
