@@ -406,6 +406,8 @@ func (d *Dynamo) ListSessions(ctx context.Context, userID string) ([]Session, er
 	in := &dynamodb.QueryInput{
 		TableName:              &d.Table,
 		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
+		// Strongly consistent, so a session ended a moment ago never shows up again.
+		ConsistentRead: aws.Bool(true),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":pk": &types.AttributeValueMemberS{Value: userPK(userID)},
 			":sk": &types.AttributeValueMemberS{Value: sessionPrefix},
