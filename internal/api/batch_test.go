@@ -38,7 +38,7 @@ func TestCreateItemsBatch(t *testing.T) {
 		t.Fatalf("first batch: %d %v", s, body)
 	}
 	first := body["items"].([]any)[0].(map[string]any)
-	if first["version"] != 1.0 || first["updatedAt"] != "2026-12-09T12:00:00Z" || first["data"] != blob {
+	if first["version"] != 1.0 || first["updatedAt"] != "2026-12-09T12:00:00.000000Z" || first["data"] != blob {
 		t.Errorf("saved item: %v", first)
 	}
 

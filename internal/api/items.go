@@ -234,7 +234,9 @@ func (h *Handler) createItems(ctx context.Context, req request, user string) res
 	}
 	seen := make(map[string]bool, len(body.Items))
 	items := make([]store.Item, len(body.Items))
-	now := h.now()
+	// One stamp for the batch, in the sync layout, and one write deadline, like a single save
+	// (TLP-033): a cursor never passes a batch still on its way.
+	now := h.stamp()
 	for i, b := range body.Items {
 		if !itemID.MatchString(b.ID) || !b.valid() || seen[b.ID] {
 			return errorResponse(http.StatusBadRequest, "invalid_item")
@@ -248,7 +250,15 @@ func (h *Handler) createItems(ctx context.Context, req request, user string) res
 	if res := h.requireVerified(ctx, user); res != nil {
 		return *res
 	}
-	saved, existing, err := h.Store.CreateItems(ctx, user, items)
+	type result struct {
+		saved    []store.Item
+		existing []string
+	}
+	res, err := writeEntry(ctx, func(ctx context.Context) (result, error) {
+		saved, existing, err := h.Store.CreateItems(ctx, user, items)
+		return result{saved, existing}, err
+	})
+	saved, existing := res.saved, res.existing
 	if saved == nil {
 		saved = []store.Item{}
 	}
