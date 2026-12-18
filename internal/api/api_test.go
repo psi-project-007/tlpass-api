@@ -661,3 +661,65 @@ func TestItemWritesNeedVerifiedEmail(t *testing.T) {
 		t.Fatalf("verified update: %d", s)
 	}
 }
+
+// TPASS-128 AC1: Trash, restore, permanent delete and empty Trash are refused with 403
+// email_unverified until the email is verified, and change nothing.
+func TestTrashRoutesNeedVerifiedEmail(t *testing.T) {
+	h := newHandler()
+	ctx := context.Background()
+	hash := store.EmailHash("demo@example.test")
+	if err := h.Store.CreateSignup(ctx, userA, hash, "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.CreateProfile(ctx, userA, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	// Seeded directly: one live entry and one already in Trash.
+	live := store.Item{ID: itemID1, Data: blob, Priority: "low", LastChangedAt: "2026-12-09T10:00:00Z", Version: 1, UpdatedAt: "2026-12-09T10:00:00Z"}
+	trashed := live
+	trashed.ID, trashed.DeletedAt, trashed.PurgeAt = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "2026-12-09T11:00:00Z", "2027-01-08T11:00:00Z"
+	for _, it := range []store.Item{live, trashed} {
+		if err := h.Store.CreateItem(ctx, userA, it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := []struct {
+		route string
+		id    string
+	}{
+		{"POST /items/{id}/trash", live.ID},
+		{"POST /items/{id}/restore", trashed.ID},
+		{"DELETE /items/{id}", trashed.ID},
+		{"DELETE /items/trash", ""},
+	}
+	for _, c := range calls {
+		var path map[string]string
+		if c.id != "" {
+			path = map[string]string{"id": c.id}
+		}
+		if s, body := call(t, h, c.route, "", path, userClaims); s != http.StatusForbidden || body["error"] != "email_unverified" {
+			t.Errorf("%s: %d %v", c.route, s, body)
+		}
+	}
+	for _, want := range []store.Item{live, trashed} {
+		got, err := h.Store.GetItem(ctx, userA, want.ID)
+		if err != nil || got != want {
+			t.Errorf("changed: %+v %v", got, err)
+		}
+	}
+
+	// Once verified, the same routes work (the live entry is trashed, then deleted for good).
+	if err := h.Store.VerifyEmail(ctx, userA, "h", 5, "2026-12-09T09:30:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	calls[2].id = live.ID
+	for _, c := range calls {
+		var path map[string]string
+		if c.id != "" {
+			path = map[string]string{"id": c.id}
+		}
+		if s, body := call(t, h, c.route, "", path, userClaims); s >= 400 {
+			t.Errorf("verified %s: %d %v", c.route, s, body)
+		}
+	}
+}

@@ -146,6 +146,9 @@ func (h *Handler) moveTrash(ctx context.Context, req request, user string, toTra
 	if !itemID.MatchString(id) {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
 	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	cur, err := h.Store.GetItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_found")
@@ -176,6 +179,9 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 	if !itemID.MatchString(id) {
 		return errorResponse(http.StatusBadRequest, "invalid_item")
 	}
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	err := h.Store.DeleteItem(ctx, user, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "not_in_trash")
@@ -187,6 +193,9 @@ func (h *Handler) deleteItem(ctx context.Context, req request, user string) resp
 }
 
 func (h *Handler) emptyTrash(ctx context.Context, _ request, user string) response {
+	if res := h.requireVerified(ctx, user); res != nil {
+		return *res
+	}
 	items, err := h.Store.ListItems(ctx, user)
 	if err != nil {
 		return internal(err)
