@@ -1,0 +1,148 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// sentMail records what the handler sends.
+type sentMail struct {
+	mu   sync.Mutex
+	sent []string
+}
+
+func (m *sentMail) Send(_ context.Context, to, subject, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, to+": "+subject)
+	return nil
+}
+
+// unconfirmedHandler has a set-up, email-verified vault for userA whose recovery key is not confirmed.
+func unconfirmedHandler(t *testing.T) *Handler {
+	t.Helper()
+	h := newHandler()
+	ctx := context.Background()
+	hash := store.EmailHash("demo@example.test")
+	if err := h.Store.CreateSignup(ctx, userA, hash, "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.VerifyEmail(ctx, userA, "h", 5, "2026-12-09T09:30:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	p := store.Profile{KDF: store.DefaultKDF, Slots: store.Slots{Master: slot, Recovery: slot}, RecoveryVerifierHash: "old", Settings: store.DefaultSettings, CreatedAt: "2026-12-09T09:00:00Z"}
+	if err := h.Store.CreateProfile(ctx, userA, hash, p); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// TPASS-217 AC2: every vault route answers 403 recovery_unconfirmed until the recovery key is
+// confirmed, and changes nothing; the profile routes stay open so the portal can finish setup.
+func TestVaultRoutesWaitForTheRecoveryKey(t *testing.T) {
+	h := unconfirmedHandler(t)
+	create := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`
+	path := map[string]string{"id": itemID1}
+	for _, c := range []struct {
+		route, body string
+		path        map[string]string
+	}{
+		{"GET /items", "", nil},
+		{"GET /items?since=2026-12-09T00:00:00Z", "", nil},
+		{"POST /items", create, nil},
+		{"PUT /items/{id}", itemJSON(1), path},
+		{"POST /items/{id}/trash", "", path},
+		{"POST /items/{id}/restore", "", path},
+		{"DELETE /items/{id}", "", path},
+		{"DELETE /items/trash", "", nil},
+	} {
+		if s, body := call(t, h, c.route, c.body, c.path, userClaims); s != http.StatusForbidden || body["error"] != "recovery_unconfirmed" {
+			t.Errorf("%s: %d %v", c.route, s, body)
+		}
+	}
+	if items, _ := h.Store.ListItems(context.Background(), userA); len(items) != 0 {
+		t.Fatalf("stored while unconfirmed: %v", items)
+	}
+	if s, body := call(t, h, "GET /profile", "", nil, userClaims); s != http.StatusOK || body["recoveryKeyRequired"] != true {
+		t.Fatalf("profile: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("confirm: %d", s)
+	}
+	if s, body := call(t, h, "POST /items", create, nil, userClaims); s != http.StatusCreated {
+		t.Fatalf("after confirmation: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK {
+		t.Fatalf("list after confirmation: %d", s)
+	}
+}
+
+// TPASS-230: PUT /profile/recovery-key needs a sign-in in the last 5 minutes, replaces the
+// slot and verifier in one write, makes the vault wait for the new words, and sends an email.
+func TestReplaceRecoveryKey(t *testing.T) {
+	h := unconfirmedHandler(t)
+	mail := &sentMail{}
+	h.Mail = mail
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("confirm: %d", s)
+	}
+	const newSlot = "v1.DDDDDDDDDDDDDDDD.DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+	const newVerifier = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+	body := `{"recoverySlot":"` + newSlot + `","verifier":"` + newVerifier + `"}`
+	claimsAt := func(secondsAgo int64) map[string]string {
+		return map[string]string{"sub": userA, "email": "demo@example.test", "auth_time": strconv.FormatInt(fixedNow.Unix()-secondsAgo, 10)}
+	}
+
+	// AC1: no auth_time, or a sign-in more than 5 minutes ago, is refused and changes nothing.
+	for name, claims := range map[string]map[string]string{
+		"no auth_time": {"sub": userA, "email": "demo@example.test"},
+		"6 minutes":    claimsAt(6 * 60),
+		"garbage":      {"sub": userA, "auth_time": "soon"},
+	} {
+		if s, res := call(t, h, "PUT /profile/recovery-key", body, nil, claims); s != http.StatusForbidden || res["error"] != "reauth_required" {
+			t.Errorf("%s: %d %v", name, s, res)
+		}
+	}
+	if p, _ := h.Store.GetProfile(context.Background(), userA); p.Slots.Recovery != slot || p.RecoveryConfirmedAt == "" {
+		t.Fatalf("changed by a refused call: %+v", p)
+	}
+
+	// Bad bodies.
+	for _, bad := range []string{`{}`, `{"recoverySlot":"plain","verifier":"` + newVerifier + `"}`, `{"recoverySlot":"` + newSlot + `","verifier":"short"}`, `{"recoverySlot":"` + newSlot + `","verifier":"` + newVerifier + `","extra":1}`} {
+		if s, _ := call(t, h, "PUT /profile/recovery-key", bad, nil, claimsAt(60)); s != http.StatusBadRequest {
+			t.Errorf("%s: %d", bad, s)
+		}
+	}
+
+	// AC2 and AC3: a fresh sign-in replaces slot and verifier hash, clears the confirmation and sends one email.
+	s, res := call(t, h, "PUT /profile/recovery-key", body, nil, claimsAt(4*60))
+	if s != http.StatusOK || res["recoveryKeyRequired"] != true {
+		t.Fatalf("replace: %d %v", s, res)
+	}
+	p, _ := h.Store.GetProfile(context.Background(), userA)
+	sum := sha256.Sum256([]byte(newVerifier))
+	if p.Slots.Recovery != newSlot || p.RecoveryVerifierHash != hex.EncodeToString(sum[:]) || p.RecoveryConfirmedAt != "" || p.Slots.Master != slot {
+		t.Fatalf("stored: %+v", p)
+	}
+	if _, ok := res["recoveryVerifier"]; ok {
+		t.Errorf("the response shows the verifier: %v", res)
+	}
+	if len(mail.sent) != 1 || mail.sent[0] != "demo@example.test: "+recoveryChangedSubject {
+		t.Errorf("mail: %v", mail.sent)
+	}
+	if s, res := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusForbidden || res["error"] != "recovery_unconfirmed" {
+		t.Errorf("vault before the new words are checked: %d %v", s, res)
+	}
+
+	// No vault: 404.
+	if s, _ := call(t, newHandler(), "PUT /profile/recovery-key", body, nil, claimsAt(0)); s != http.StatusNotFound {
+		t.Errorf("no profile: %d", s)
+	}
+}

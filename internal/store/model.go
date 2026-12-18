@@ -94,6 +94,9 @@ type Store interface {
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
+	// ReplaceRecovery sets a new recovery slot and verifier hash in one write and removes
+	// recoveryConfirmedAt (TLP-040); ErrNotFound unless the vault is set up.
+	ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 

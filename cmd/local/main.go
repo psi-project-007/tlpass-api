@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -131,11 +132,15 @@ func main() {
 			RouteKey: key, Body: string(body), PathParameters: params, QueryStringParameters: query, Headers: headers,
 		}
 		if email := r.Header.Get("X-Local-User"); email != "" {
-			// One fixed session per email stands in for Cognito's origin_jti.
+			// One fixed session per email stands in for Cognito's origin_jti. There is no real
+			// sign-in here, so every request counts as a fresh one (auth_time now, TLP-040).
 			hash := api.EmailHash(email)
 			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
-					Claims: map[string]string{"sub": localUser(email), "email": email, "origin_jti": "local-" + hash[32:48]},
+					Claims: map[string]string{
+						"sub": localUser(email), "email": email, "origin_jti": "local-" + hash[32:48],
+						"auth_time": strconv.FormatInt(time.Now().Unix(), 10),
+					},
 				},
 			}
 		}

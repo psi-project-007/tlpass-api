@@ -201,6 +201,26 @@ func (d *Dynamo) ConfirmRecovery(ctx context.Context, userID, at string) error {
 	return err
 }
 
+// ReplaceRecovery replaces the recovery slot and the verifier hash and removes
+// recoveryConfirmedAt in one UpdateItem, so the old words stop working at once (TLP-040).
+func (d *Dynamo) ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                &d.Table,
+		Key:                      key(userPK(userID), profileSK),
+		UpdateExpression:         aws.String("SET slots.#r = :slot, recoveryVerifier = :verifier REMOVE recoveryConfirmedAt"),
+		ConditionExpression:      aws.String("attribute_exists(slots)"),
+		ExpressionAttributeNames: map[string]string{"#r": "recovery"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":slot":     &types.AttributeValueMemberS{Value: slot},
+			":verifier": &types.AttributeValueMemberS{Value: verifierHash},
+		},
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
 // UpdateSettings sets the settings map, only on a profile whose vault is set up.
 func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) error {
 	av, err := attributevalue.Marshal(s)
