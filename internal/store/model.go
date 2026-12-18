@@ -52,6 +52,14 @@ type Profile struct {
 	EmailVerifiedAt      string   `dynamodbav:"emailVerifiedAt,omitempty"`
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	CreatedAt            string   `dynamodbav:"createdAt"`
+	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
+}
+
+// Lockout holds the server-side attempt counters on the profile, so reloading the page
+// cannot reset them (TLP-018).
+type Lockout struct {
+	// WrongUnlock counts wrong master passwords on the unlock screen in a row.
+	WrongUnlock int `dynamodbav:"wrongUnlock"`
 }
 
 // Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
@@ -94,6 +102,11 @@ type Store interface {
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
+	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile and returns the new
+	// count (TLP-018); ErrNotFound if the vault is not set up.
+	AddWrongUnlock(ctx context.Context, userID string) (int, error)
+	// ResetWrongUnlock sets lockout.wrongUnlock to 0. A profile without a count is left as it is.
+	ResetWrongUnlock(ctx context.Context, userID string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 

@@ -68,6 +68,8 @@ var routes = map[string]route{
 	"POST /items/{id}/restore":         (*Handler).restoreItem,
 	"DELETE /items/trash":              (*Handler).emptyTrash,
 	"DELETE /sessions/current":         (*Handler).endSession,
+	"POST /unlock/failed":              (*Handler).unlockFailed,
+	"POST /unlock/succeeded":           (*Handler).unlockSucceeded,
 }
 
 // Handle is the Lambda entry point. Whatever a route returns, the response goes out with

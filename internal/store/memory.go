@@ -115,6 +115,28 @@ func (m *Memory) UpdateSettings(_ context.Context, userID string, s Settings) er
 	return nil
 }
 
+func (m *Memory) AddWrongUnlock(_ context.Context, userID string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	p.Lockout.WrongUnlock++
+	m.profiles[userID] = p
+	return p.Lockout.WrongUnlock, nil
+}
+
+func (m *Memory) ResetWrongUnlock(_ context.Context, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.profiles[userID]; ok {
+		p.Lockout.WrongUnlock = 0
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
 func (m *Memory) ListItems(_ context.Context, userID string) ([]Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

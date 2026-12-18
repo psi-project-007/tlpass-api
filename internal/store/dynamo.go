@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 )
 
 // DynamoAPI is the part of the DynamoDB client the store uses.
@@ -218,6 +219,74 @@ func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) 
 		return ErrNotFound
 	}
 	return err
+}
+
+// AddWrongUnlock is one atomic ADD on lockout.wrongUnlock, so parallel calls each count.
+// A profile from before TLP-018 has no lockout map, and DynamoDB refuses a nested path under
+// a missing map, so the first call creates the map and tries again.
+func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID string) (int, error) {
+	n, err := d.addWrongUnlock(ctx, userID)
+	if isValidation(err) {
+		_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:           &d.Table,
+			Key:                 key(userPK(userID), profileSK),
+			UpdateExpression:    aws.String("SET lockout = :empty"),
+			ConditionExpression: aws.String("attribute_exists(slots.master) AND attribute_not_exists(lockout)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":empty": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{}},
+			},
+		})
+		if err != nil && !isConditionFailed(err) {
+			return 0, err
+		}
+		n, err = d.addWrongUnlock(ctx, userID)
+	}
+	return n, err
+}
+
+func (d *Dynamo) addWrongUnlock(ctx context.Context, userID string) (int, error) {
+	res, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("ADD lockout.wrongUnlock :one"),
+		ConditionExpression:       aws.String("attribute_exists(slots.master)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":one": &types.AttributeValueMemberN{Value: "1"}},
+		ReturnValues:              types.ReturnValueUpdatedNew,
+	})
+	if isConditionFailed(err) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Lockout Lockout `dynamodbav:"lockout"`
+	}
+	if err := attributevalue.UnmarshalMap(res.Attributes, &out); err != nil {
+		return 0, err
+	}
+	return out.Lockout.WrongUnlock, nil
+}
+
+// ResetWrongUnlock sets only lockout.wrongUnlock, so other lockout counters stay.
+func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero"),
+		ConditionExpression:       aws.String("attribute_exists(lockout)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
+}
+
+// isValidation is DynamoDB's ValidationException, which a nested path under a missing map gets.
+func isValidation(err error) bool {
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "ValidationException"
 }
 
 func itemFrom(av map[string]types.AttributeValue) (Item, error) {
