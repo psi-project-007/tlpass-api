@@ -26,6 +26,9 @@ func routeKey(method, path string) (string, map[string]string) {
 		parts[1] = "{id}"
 		return method + " /" + strings.Join(parts, "/"), params
 	}
+	if len(parts) == 2 && parts[0] == "sessions" && parts[1] != "current" {
+		return method + " /sessions/{id}", map[string]string{"id": parts[1]}
+	}
 	return method + " " + path, nil
 }
 

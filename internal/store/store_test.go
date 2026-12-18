@@ -197,6 +197,25 @@ func TestSessionContract(t *testing.T) {
 			if items, err := s.ListItems(ctx, "u1"); err != nil || len(items) != 0 {
 				t.Errorf("items %v %v", items, err)
 			}
+			// ListSessions returns only this user's session records, with their ids (TLP-009).
+			other := rec
+			other.ID, other.Device = "j2", "iPhone"
+			if err := s.CreateSession(ctx, "u1", other); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSession(ctx, "u2", Session{ID: "j3", ExpiresAt: rec.ExpiresAt}); err != nil {
+				t.Fatal(err)
+			}
+			list, err := s.ListSessions(ctx, "u1")
+			if err != nil || len(list) != 2 || list[0] != rec || list[1] != other {
+				t.Errorf("list: %+v %v", list, err)
+			}
+			if err := s.DeleteSession(ctx, "u1", "j2"); err != nil {
+				t.Fatal(err)
+			}
+			if list, _ := s.ListSessions(ctx, "u3"); len(list) != 0 {
+				t.Errorf("u3 sees %+v", list)
+			}
 			// Deleting ends the session; deleting it again is not an error.
 			for i := 0; i < 2; i++ {
 				if err := s.DeleteSession(ctx, "u1", "j1"); err != nil {

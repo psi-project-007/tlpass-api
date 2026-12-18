@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -207,6 +208,20 @@ func (m *Memory) GetSession(_ context.Context, userID, sessionID string) (Sessio
 		return Session{}, ErrNotFound
 	}
 	return s, nil
+}
+
+func (m *Memory) ListSessions(_ context.Context, userID string) ([]Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Session{}
+	for k, s := range m.sessions {
+		if id, ok := strings.CutPrefix(k, userID+"/"); ok {
+			s.ID = id
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 func (m *Memory) TouchSession(_ context.Context, userID, sessionID, at string) error {
