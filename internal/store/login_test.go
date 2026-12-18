@@ -72,8 +72,18 @@ func TestLoginLockoutContract(t *testing.T) {
 			if l, _ := s.GetLoginLockout(ctx, "l1"); l.Attempts != 0 || !l.CaptchaRequired || l.LockedUntil != until {
 				t.Fatalf("after reset %+v", l)
 			}
-			if err := s.PassLoginCheck(ctx, "l1"); err != nil {
-				t.Fatal(err)
+			// A check passed against an older lock leaves the flag of the current one.
+			if cleared, err := s.PassLoginCheck(ctx, "l1", "2026-12-18T09:00:00Z"); err != nil || cleared {
+				t.Fatalf("check for an older lock: %v %v", cleared, err)
+			}
+			if l, _ := s.GetLoginLockout(ctx, "l1"); !l.CaptchaRequired {
+				t.Fatalf("older check cleared the flag %+v", l)
+			}
+			if cleared, err := s.PassLoginCheck(ctx, "l1", until); err != nil || !cleared {
+				t.Fatalf("check: %v %v", cleared, err)
+			}
+			if cleared, _ := s.PassLoginCheck(ctx, "l1", until); cleared {
+				t.Fatal("a second check cleared an absent flag")
 			}
 			if l, _ := s.GetLoginLockout(ctx, "l1"); l.CaptchaRequired {
 				t.Fatalf("after check %+v", l)

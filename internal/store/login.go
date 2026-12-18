@@ -40,8 +40,10 @@ type LoginStore interface {
 	// count, only while the count is above limit and no lock runs past now. started is
 	// false when another attempt started the lock first, so only one attempt sends the email.
 	StartLoginLock(ctx context.Context, userID, now, until string, limit int) (started bool, err error)
-	// PassLoginCheck clears the human-check flag after a passed check.
-	PassLoginCheck(ctx context.Context, userID string) error
+	// PassLoginCheck clears the human-check flag after a passed check, only while the lock
+	// it was asked for is still the latest one: lockedUntil is the end of that lock as read
+	// before the check. cleared is false when a newer lock has set the flag again since.
+	PassLoginCheck(ctx context.Context, userID, lockedUntil string) (cleared bool, err error)
 	// ResetLogins clears the count after a successful sign-in. The human-check flag stays.
 	ResetLogins(ctx context.Context, userID string) error
 }
@@ -93,14 +95,16 @@ func (m *Memory) StartLoginLock(_ context.Context, userID, now, until string, li
 	return true, nil
 }
 
-func (m *Memory) PassLoginCheck(_ context.Context, userID string) error {
+func (m *Memory) PassLoginCheck(_ context.Context, userID, lockedUntil string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l, ok := m.logins[userID]; ok {
-		l.CaptchaRequired = false
-		m.logins[userID] = l
+	l, ok := m.logins[userID]
+	if !ok || !l.CaptchaRequired || l.LockedUntil != lockedUntil {
+		return false, nil
 	}
-	return nil
+	l.CaptchaRequired = false
+	m.logins[userID] = l
+	return true, nil
 }
 
 func (m *Memory) ResetLogins(_ context.Context, userID string) error {
@@ -254,8 +258,21 @@ func (d *Dynamo) removeLockout(ctx context.Context, userID, expr string) error {
 	return err
 }
 
-func (d *Dynamo) PassLoginCheck(ctx context.Context, userID string) error {
-	return d.removeLockout(ctx, userID, "REMOVE lockout.captchaRequired")
+func (d *Dynamo) PassLoginCheck(ctx context.Context, userID, lockedUntil string) (bool, error) {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("REMOVE lockout.captchaRequired"),
+		ConditionExpression: aws.String("lockout.captchaRequired = :yes AND lockout.lockedUntil = :seen"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":yes":  &types.AttributeValueMemberBOOL{Value: true},
+			":seen": &types.AttributeValueMemberS{Value: lockedUntil},
+		},
+	})
+	if isConditionFailed(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (d *Dynamo) ResetLogins(ctx context.Context, userID string) error {

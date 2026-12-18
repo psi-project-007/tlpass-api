@@ -25,10 +25,18 @@ func lockHandler(t *testing.T, email string) (*Handler, *store.Memory, *time.Tim
 }
 
 // fakeCheck passes only the token Turnstile's always-pass test keys produce.
-type fakeCheck struct{ tokens []string }
+type fakeCheck struct {
+	tokens []string
+	during func() // runs while the token is being verified
+}
 
 func (f *fakeCheck) Verify(_ context.Context, token string) (bool, error) {
 	f.tokens = append(f.tokens, token)
+	if f.during != nil {
+		run := f.during
+		f.during = nil
+		run()
+	}
 	return token == "XXXX.DUMMY.TOKEN.XXXX", nil
 }
 
@@ -126,6 +134,36 @@ func TestAfterTheLockAHumanCheckComesFirst(t *testing.T) {
 	// Still a single lock email.
 	if notes, _ := mem.GetTestNotes(context.Background(), email, *clock); len(notes) != 1 {
 		t.Fatalf("lock emails %q", notes)
+	}
+}
+
+// A check that was slow to verify answers the lock it was asked for. When a newer lock
+// has started meanwhile, the attempt is refused and the newer lock still asks for a check
+// once it ends.
+func TestSlowCheckDoesNotClearANewerLock(t *testing.T) {
+	const email = "slow@example.test"
+	h, mem, clock, check := lockHandler(t, email)
+	for i := 0; i <= LoginLimit; i++ {
+		attempt(t, h, email, "")
+	}
+	*clock = clock.Add(LoginLock)
+	check.during = func() {
+		// Another attempt passes its check and five more fail, then the sixth locks again.
+		inner := &Handler{Store: h.Store, Now: h.Now, TestInbox: true, HumanCheck: &fakeCheck{}}
+		for i := 0; i <= LoginLimit+1; i++ {
+			attempt(t, inner, email, "XXXX.DUMMY.TOKEN.XXXX")
+		}
+	}
+	if attempt(t, h, email, "XXXX.DUMMY.TOKEN.XXXX") {
+		t.Fatal("a slow check was let through during a newer lock")
+	}
+	l, _ := mem.GetLoginLockout(context.Background(), lockUser)
+	if !l.CaptchaRequired || l.LockedUntil <= clock.Format(time.RFC3339) {
+		t.Fatalf("newer lock lost its check %+v", l)
+	}
+	*clock = clock.Add(LoginLock)
+	if attempt(t, h, email, "") {
+		t.Fatal("no token after the newer lock was let through")
 	}
 }
 

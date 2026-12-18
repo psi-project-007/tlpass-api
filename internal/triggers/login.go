@@ -82,8 +82,14 @@ func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (j
 		if !h.humanCheckPassed(ctx, ev.Request.ValidationData[TurnstileField]) {
 			return nil, refuse()
 		}
-		if err := h.Store.PassLoginCheck(ctx, user); err != nil {
+		// The check answers the lock read above. If a newer lock has asked again while the
+		// token was being verified, this attempt needs a check for that lock.
+		cleared, err := h.Store.PassLoginCheck(ctx, user, l.LockedUntil)
+		if err != nil {
 			return nil, err
+		}
+		if !cleared {
+			return nil, refuse()
 		}
 	}
 	n, err := h.Store.CountLogin(ctx, user, at, now.Add(-LoginWindow).Format(time.RFC3339))
