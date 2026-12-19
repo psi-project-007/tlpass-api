@@ -31,6 +31,10 @@ type PendingReset struct {
 	// then release the recovery slot without MFA until ReadyUntil.
 	Ready      bool   `json:"ready,omitempty" dynamodbav:"ready,omitempty"`
 	ReadyUntil string `json:"readyUntil,omitempty" dynamodbav:"readyUntil,omitempty"`
+	// Firing marks a recovery reset whose timer fired and whose ready step is running. The
+	// reset stays on the profile meanwhile, so a completion or a cancel still sees and removes
+	// it, and the ready step then finds it gone (ReadyPendingReset) instead of restoring it.
+	Firing bool `json:"-" dynamodbav:"firing,omitempty"`
 }
 
 // ReadyRecovery: a recovery without the authenticator is ready to finish at now (TLP-039).
@@ -58,6 +62,12 @@ func (r ResetState) RecoveryBlocked(now time.Time) bool {
 
 // ResetStore keeps pending resets and the recovery key attempt counter on the profile.
 type ResetStore interface {
+	// FirePendingReset marks the pending reset with this schedule name as firing (TLP-039).
+	// ErrNotFound when it is gone or already ready.
+	FirePendingReset(ctx context.Context, userID, scheduleName string) error
+	// ReadyPendingReset turns the firing reset with this schedule name into a ready one until
+	// readyUntil. ErrNotFound when it was removed meanwhile (a completion or a cancel).
+	ReadyPendingReset(ctx context.Context, userID, scheduleName, readyUntil string) error
 	// StartPendingReset stores the pending reset on a set-up profile. ErrExists when one is
 	// already pending, ErrNotFound when the vault is not set up, ErrClosed when the account is
 	// being deleted (see fence.go).
@@ -88,6 +98,34 @@ func (m *Memory) StartPendingReset(_ context.Context, userID string, r PendingRe
 	if p.PendingReset != nil {
 		return ErrExists
 	}
+	p.PendingReset = &r
+	m.profiles[userID] = p
+	return nil
+}
+
+func (m *Memory) FirePendingReset(_ context.Context, userID, scheduleName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok || p.PendingReset == nil || p.PendingReset.ScheduleName != scheduleName || p.PendingReset.Ready {
+		return ErrNotFound
+	}
+	r := *p.PendingReset
+	r.Firing = true
+	p.PendingReset = &r
+	m.profiles[userID] = p
+	return nil
+}
+
+func (m *Memory) ReadyPendingReset(_ context.Context, userID, scheduleName, readyUntil string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok || p.PendingReset == nil || p.PendingReset.ScheduleName != scheduleName || !p.PendingReset.Firing {
+		return ErrNotFound
+	}
+	r := *p.PendingReset
+	r.Firing, r.Ready, r.ReadyUntil = false, true, readyUntil
 	p.PendingReset = &r
 	m.profiles[userID] = p
 	return nil
@@ -164,6 +202,19 @@ func (d *Dynamo) StartPendingReset(ctx context.Context, userID string, r Pending
 		}
 	}
 	return err
+}
+
+func (d *Dynamo) FirePendingReset(ctx context.Context, userID, scheduleName string) error {
+	return d.updateProfile(ctx, userID, "SET pendingReset.firing = :t",
+		"pendingReset.scheduleName = :name AND attribute_not_exists(pendingReset.ready)",
+		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}, ":t": &types.AttributeValueMemberBOOL{Value: true}})
+}
+
+func (d *Dynamo) ReadyPendingReset(ctx context.Context, userID, scheduleName, readyUntil string) error {
+	return d.updateProfile(ctx, userID, "SET pendingReset.ready = :t, pendingReset.readyUntil = :u REMOVE pendingReset.firing",
+		"pendingReset.scheduleName = :name AND pendingReset.firing = :t",
+		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}, ":t": &types.AttributeValueMemberBOOL{Value: true},
+			":u": &types.AttributeValueMemberS{Value: readyUntil}})
 }
 
 func (d *Dynamo) ClearPendingReset(ctx context.Context, userID, scheduleName string) error {
