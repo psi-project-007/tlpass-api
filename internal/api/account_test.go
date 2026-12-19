@@ -165,3 +165,63 @@ func TestDeleteAccountRefusesLateSignIns(t *testing.T) {
 		t.Errorf("sessions %d", n)
 	}
 }
+
+// A deletion that failed part-way can be sent again after the 5-minute sign-in window: the
+// started deletion is the proof that the user asked. A sign-in this old with no deletion
+// started is still refused (TestDeleteAccountNeedsARecentSignIn). Fake data.
+func TestDeleteAccountResumesAfterTheReauthWindow(t *testing.T) {
+	h, users, _ := deleteHandler(t)
+	users.fail = true
+	if s, _ := call(t, h, "DELETE /account", "", nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("with Cognito down: %d", s)
+	}
+	users.fail = false
+	if s, res := call(t, h, "DELETE /account", "", nil, masterClaims(3600)); s != http.StatusNoContent {
+		t.Fatalf("retry an hour later: %d %v", s, res)
+	}
+	if len(users.deleted) != 1 || len(liveSessions(t, h)) != 0 {
+		t.Errorf("after retry: %v, %d sessions", users.deleted, len(liveSessions(t, h)))
+	}
+}
+
+// hookTimers runs before once, as the first Create starts, to put another request in between
+// storing a reset and setting its timer.
+type hookTimers struct {
+	*fakeTimers
+	before func()
+}
+
+func (f *hookTimers) Create(ctx context.Context, name string, at time.Time, input []byte) error {
+	if b := f.before; b != nil {
+		f.before = nil
+		b()
+	}
+	return f.fakeTimers.Create(ctx, name, at, input)
+}
+
+// A lost-MFA reset that races the deletion leaves no timer: stored before the deletion read
+// the profile, its timer is removed after it is set; asked after, it is refused. Fake data.
+func TestDeleteAccountLeavesNoResetTimer(t *testing.T) {
+	h, _ := masterHandler(t)
+	ctx := context.Background()
+	h.Users = &fakeUsers{}
+	timers := &hookTimers{fakeTimers: &fakeTimers{set: map[string]time.Time{}, inputs: map[string][]byte{}}}
+	h.Resets = &reset.Pending{Store: h.Store, Timers: timers, Now: h.Now, Wait: time.Hour}
+	timers.before = func() {
+		if s, res := call(t, h, "DELETE /account", "", nil, masterClaims(0)); s != http.StatusNoContent {
+			t.Errorf("deletion: %d %v", s, res)
+		}
+	}
+	if _, _, err := h.Resets.Start(ctx, userA, reset.TypeMFA); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("reset during the deletion: %v", err)
+	}
+	if len(timers.set) != 0 {
+		t.Errorf("timer left: %v", timers.set)
+	}
+	if _, _, err := h.Resets.Start(ctx, userA, reset.TypeMFA); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("reset after the deletion: %v", err)
+	}
+	if len(timers.set) != 0 {
+		t.Errorf("timer set after the deletion: %v", timers.set)
+	}
+}

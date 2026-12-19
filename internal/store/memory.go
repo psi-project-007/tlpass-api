@@ -324,7 +324,7 @@ func (m *Memory) DeleteItem(_ context.Context, userID, itemID, at string) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.items[userID][itemID]
-	if !ok || cur.DeletedAt == "" {
+	if !ok || cur.DeletedAt == "" || m.fenced(userID, time.Now()) {
 		return ErrNotFound
 	}
 	delete(m.items[userID], itemID)
