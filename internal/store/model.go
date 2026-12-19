@@ -193,6 +193,7 @@ type Store interface {
 	DeleteSession(ctx context.Context, userID, sessionID string) error
 
 	VerifyStore
+	LoginStore
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

@@ -23,6 +23,7 @@ type Memory struct {
 	verify    map[string]memVerify
 	testCodes map[string]testCode
 	testNotes map[string][]testNote
+	logins    map[string]LoginLockout
 }
 
 // NewMemory returns an empty in-memory store.
@@ -38,6 +39,7 @@ func NewMemory() *Memory {
 		verify:    map[string]memVerify{},
 		testCodes: map[string]testCode{},
 		testNotes: map[string][]testNote{},
+		logins:    map[string]LoginLockout{},
 	}
 }
 
