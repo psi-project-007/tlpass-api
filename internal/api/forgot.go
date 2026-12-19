@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/cognito"
+	"github.com/psi-project-007/tlpass-api/internal/reset"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
@@ -188,6 +189,9 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	if err := h.Store.ResetRecoveryFailures(ctx, user); err != nil {
 		return internal(err)
 	}
+	// After the wait of a recovery without the authenticator (TLP-039), the email code and
+	// the recovery key are enough: the token counts as MFA-proven and the slot comes now.
+	waited := p.PendingReset.ReadyRecovery(now)
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		return internal(err)
@@ -195,13 +199,19 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	token := base64.RawURLEncoding.EncodeToString(secret)
 	next := store.Recovery{
 		EmailHash: r.EmailHash, SentAt: r.SentAt, TokenHash: verify.Hash(token),
-		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now),
+		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now), MFAProven: waited,
 	}
 	if err := h.Store.PutRecovery(ctx, user, r.Version, next); errors.Is(err, store.ErrConflict) {
 		// Another request used or replaced this code first.
 		return invalid
 	} else if err != nil {
 		return internal(err)
+	}
+	if waited {
+		return jsonResponse(http.StatusOK, map[string]any{
+			"recoveryToken": user + "." + token, "waited": true,
+			"kdf": p.KDF, "slots": map[string]string{"recovery": p.Slots.Recovery},
+		})
 	}
 	return jsonResponse(http.StatusOK, map[string]string{"recoveryToken": user + "." + token})
 }
@@ -329,6 +339,12 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 		return response{StatusCode: http.StatusNoContent, Headers: headers}
 	} else if err != nil {
 		return internal(err)
+	}
+	// A ready recovery without the authenticator is finished now (TLP-039).
+	if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil && p.PendingReset.Type == reset.TypeRecovery {
+		if err := h.Store.ClearPendingReset(ctx, user, p.PendingReset.ScheduleName); err != nil && !errors.Is(err, store.ErrNotFound) {
+			slog.ErrorContext(ctx, "ready recovery not cleared", "error", err)
+		}
 	}
 	if err := h.finishRecovery(ctx, user); err != nil {
 		return internal(err)

@@ -27,6 +27,19 @@ type PendingReset struct {
 	StartedAt       string `json:"startedAt" dynamodbav:"startedAt"`
 	CompletesAt     string `json:"completesAt" dynamodbav:"completesAt"`
 	CancelTokenHash string `json:"-" dynamodbav:"cancelTokenHash"`
+	// Ready marks a recovery whose wait is over (TLP-039): the email code and recovery key
+	// then release the recovery slot without MFA until ReadyUntil.
+	Ready      bool   `json:"ready,omitempty" dynamodbav:"ready,omitempty"`
+	ReadyUntil string `json:"readyUntil,omitempty" dynamodbav:"readyUntil,omitempty"`
+}
+
+// ReadyRecovery: a recovery without the authenticator is ready to finish at now (TLP-039).
+func (r *PendingReset) ReadyRecovery(now time.Time) bool {
+	if r == nil || r.Type != "recovery" || !r.Ready {
+		return false
+	}
+	until, err := time.Parse(time.RFC3339, r.ReadyUntil)
+	return err == nil && now.Before(until)
 }
 
 // ResetState is part of the profile. RecoveryAttempts counts wrong recovery keys in a row;

@@ -22,6 +22,13 @@ import (
 // TypeMFA removes the TOTP device (TLP-008).
 const TypeMFA = "mfa"
 
+// TypeRecovery is a recovery without the authenticator (TLP-039): when its wait is over the
+// TOTP device is removed and the recovery becomes ready for ReadyFor.
+const TypeRecovery = "recovery"
+
+// ReadyFor is how long a ready recovery can be finished (TLP-039: 7 days).
+const ReadyFor = 7 * 24 * time.Hour
+
 // DefaultWait is the wait in production; dev sets RESET_WAIT (for example 2m) for the e2e tests.
 const DefaultWait = 72 * time.Hour
 

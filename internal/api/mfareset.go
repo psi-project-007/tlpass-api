@@ -265,6 +265,14 @@ func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 			return err
 		}
 		return nil
+	case reset.TypeRecovery:
+		if err := h.readyRecovery(ctx, f.UserID, r); err != nil {
+			if restoreErr := h.Resets.Restore(ctx, f.UserID, r); restoreErr != nil {
+				slog.ErrorContext(ctx, "claimed reset not restored", "error", restoreErr)
+			}
+			return err
+		}
+		return nil
 	default:
 		slog.ErrorContext(ctx, "unknown reset type", "type", f.Type)
 		return nil
