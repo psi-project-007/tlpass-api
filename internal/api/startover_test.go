@@ -426,3 +426,65 @@ func TestStartOverWaitNeedsTheEmailAndUsesUpTheCode(t *testing.T) {
 		t.Fatalf("scheduled again: %v", w.timers.set)
 	}
 }
+
+// Two requests with the same email code on a ready account: the late one stops before it
+// empties anything, so a fresh vault the first one's token set up meanwhile stays. Fake data.
+func TestStartOverLateCodeKeepsTheFreshVault(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	ctx := context.Background()
+	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	later(h, recoveryResendGap+time.Second)
+	code := startRecovery(t, h)
+	base := h.Store
+	inner := 0
+	h.Store = &profileHookStore{Store: base, before: func() {
+		s, res := startOver(t, h, code, "")
+		if inner = s; s != http.StatusOK {
+			return
+		}
+		if s, res := completeStartOver(t, h, res["recoveryToken"].(string)); s != http.StatusNoContent {
+			t.Errorf("complete: %d %v", s, res)
+		}
+		if s, res := call(t, h, "POST /profile", profileJSON, nil, map[string]string{"sub": userA, "email": mfaEmail}); s != http.StatusOK {
+			t.Errorf("fresh vault: %d %v", s, res)
+		}
+	}}
+	s, _ := startOver(t, h, code, "")
+	h.Store = base
+	if inner == http.StatusOK {
+		if s != http.StatusBadRequest {
+			t.Errorf("late copy: %d", s)
+		}
+		if _, err := base.GetProfile(ctx, userA); err != nil {
+			t.Fatalf("the late copy emptied the fresh vault: %v", err)
+		}
+	} else if s != http.StatusOK {
+		t.Fatalf("neither copy went on: %d, %d", s, inner)
+	}
+}
+
+// A start-over waits for a running master password change instead of removing its slot
+// (409 change_in_progress, nothing deleted); once that change has gone stale, a new email
+// code finishes it. Fake data.
+func TestStartOverWaitsForARunningPasswordChange(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	ctx := context.Background()
+	addItems(t, h, 2)
+	now := h.Now().UTC()
+	if err := h.Store.SetPendingMaster(ctx, userA, "running", now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+		t.Fatal(err)
+	}
+	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("beside a running change: %d %v", s, res)
+	}
+	if items, _ := h.Store.ListItems(ctx, userA); len(items) != 2 || profileOf(t, h).Slots.MasterPending != "running" {
+		t.Fatalf("emptied beside a running change: %d items", len(items))
+	}
+	later(h, changeStale+recoveryResendGap)
+	if s, res := startOver(t, h, startRecovery(t, h), ""); s != http.StatusOK || res["recoveryToken"] == nil {
+		t.Fatalf("after the change went stale: %d %v", s, res)
+	}
+	emptied(t, h)
+}

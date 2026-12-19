@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 )
@@ -16,7 +17,7 @@ func TestStartOverContract(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
-			if err := s.StartOver(ctx, "so0"); !errors.Is(err, ErrNotFound) {
+			if err := s.StartOver(ctx, "so0", "2026-12-19T00:00:00Z"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("no account: %v", err)
 			}
 			if err := s.CreateSignup(ctx, "so1", "soe1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
@@ -44,7 +45,7 @@ func TestStartOverContract(t *testing.T) {
 			}
 
 			for run := 0; run < 2; run++ {
-				if err := s.StartOver(ctx, "so1"); err != nil {
+				if err := s.StartOver(ctx, "so1", "2026-12-19T00:00:00Z"); err != nil {
 					t.Fatalf("run %d: %v", run, err)
 				}
 			}
@@ -129,7 +130,7 @@ func TestStartOverFencesConcurrentSaves(t *testing.T) {
 					results[i] = s.CreateItem(ctx, "sf1", old(fmt.Sprintf("racing%02d", i)))
 				}(i)
 			}
-			if err := s.StartOver(ctx, "sf1"); err != nil {
+			if err := s.StartOver(ctx, "sf1", "2026-12-19T00:00:00Z"); err != nil {
 				t.Fatal(err)
 			}
 			wg.Wait()
@@ -149,6 +150,60 @@ func TestStartOverFencesConcurrentSaves(t *testing.T) {
 			}
 			if err := s.CreateItem(ctx, "sf1", old("after")); !errors.Is(err, ErrClosed) {
 				t.Errorf("save right after the start-over: %v", err)
+			}
+		})
+	}
+}
+
+// A start-over waits for a running master password change (ErrExists before anything is
+// deleted), and once it runs no change starts until its fence ends (ErrClosed). Its short
+// fence never replaces an account deletion's. Fake data only.
+func TestStartOverAndMasterChangesTakeTurns(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			for _, u := range []string{"st1", "st2"} {
+				if err := s.CreateSignup(ctx, u, u+"e", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.CreateProfile(ctx, u, u+"e", p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			basis := MasterBasis{KDF: DefaultKDF, Master: "m"}
+			now := time.Now().UTC()
+			at := now.Add(-10 * time.Second).Format(time.RFC3339Nano)
+			if err := s.SetPendingMaster(ctx, "st1", "p", at, now.Add(-time.Minute).Format(time.RFC3339Nano), basis); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.StartOver(ctx, "st1", now.Add(-time.Minute).Format(time.RFC3339Nano)); !errors.Is(err, ErrExists) {
+				t.Fatalf("beside a running change: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "st1"); got.Slots.Master != "m" || got.Slots.MasterPending != "p" {
+				t.Fatalf("emptied beside a running change: %+v", got.Slots)
+			}
+			if err := s.StartOver(ctx, "st1", now.Format(time.RFC3339Nano)); err != nil {
+				t.Fatalf("after the change went stale: %v", err)
+			}
+			if err := s.StartOver(ctx, "st2", now.Format(time.RFC3339Nano)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateProfile(ctx, "st2", "st2e", p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetPendingMaster(ctx, "st2", "q", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basis); !errors.Is(err, ErrClosed) {
+				t.Fatalf("change inside the start-over fence: %v", err)
+			}
+			if err := s.CloseAccount(ctx, "st2"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.StartOver(ctx, "st2", now.Format(time.RFC3339Nano)); err != nil {
+				t.Fatal(err)
+			}
+			if closing, err := s.AccountClosing(ctx, "st2"); err != nil || !closing {
+				t.Fatalf("start-over shortened the deletion's fence: %v %v", closing, err)
 			}
 		})
 	}

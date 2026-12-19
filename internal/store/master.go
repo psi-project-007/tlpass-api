@@ -25,6 +25,7 @@ type MasterStore interface {
 	// staleBefore; an older one (a change that stopped half-way) is replaced. ErrNotFound if
 	// the vault is not set up. ErrConflict when the profile's KDF or master slot is no longer
 	// basis, the profile the caller checked the change against (a recovery completed between).
+	// ErrClosed while the account is being emptied or deleted (see fence.go).
 	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error
 	// PromotePendingMaster moves the pending slot to slots.master, only if it is still slot
 	// (any pending slot when slot is ""); ErrNotFound otherwise.
@@ -53,6 +54,9 @@ func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefo
 	}
 	if !basis.matches(p) {
 		return ErrConflict
+	}
+	if m.fenced(userID, clock(at)) {
+		return ErrClosed
 	}
 	if p.Slots.MasterPending != "" && p.MasterPendingSetAt >= staleBefore {
 		return ErrExists
@@ -133,9 +137,14 @@ func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBe
 			ConditionExpression:       aws.String("attribute_not_exists(completingHash) OR tokenExpiresAt <= :now"),
 			ExpressionAttributeValues: map[string]types.AttributeValue{":now": str(clock(at).Format(time.RFC3339))},
 		}},
+		// No change starts while the account is emptied (start-over) or deleted.
+		d.fenceCheck(userID, clock(at)),
 	}})
 	var tce *types.TransactionCanceledException
-	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 3 {
+		if aws.ToString(tce.CancellationReasons[2].Code) == "ConditionalCheckFailed" {
+			return ErrClosed
+		}
 		if aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
 			return ErrExists
 		}

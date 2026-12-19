@@ -65,12 +65,19 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	}
 	now := h.Now().UTC()
 	if startOverReady(r, now) {
-		// The reset was allowed (MFA proven or the wait over); finish emptying the account if
-		// that was cut short, then give the token.
+		// The reset was allowed (MFA proven or the wait over). The token replaces this attempt
+		// first, at the version read: of two requests with the same code only one goes on, and
+		// one whose attempt was used meanwhile (its token may since have set up a fresh vault)
+		// stops before it empties anything. Then emptying is finished if it was cut short; a
+		// failure there answers 500, and a new email code runs it again (the marker stays).
+		token, res := h.issueStartOverToken(ctx, user, r)
+		if res != nil {
+			return *res
+		}
 		if res := h.finishStartOver(ctx, user); res != nil {
 			return *res
 		}
-		return h.startOverToken(ctx, user, r)
+		return startOverDone(user, token)
 	}
 	_, err := h.Store.GetProfile(ctx, user)
 	if errors.Is(err, store.ErrNotFound) {
@@ -135,14 +142,24 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		return *res
 	}
 	h.tell(ctx, email, startOverSubject, startOverDeletedNotice+"Log in with your new master password to set the account up again. "+startOverNotMeNotice)
-	return h.startOverToken(ctx, user, r)
+	token, res := h.issueStartOverToken(ctx, user, r)
+	if res != nil {
+		return *res
+	}
+	return startOverDone(user, token)
 }
 
-// startOverToken replaces the attempt with a token that finishes the start-over.
-func (h *Handler) startOverToken(ctx context.Context, user string, r store.Recovery) response {
+func startOverDone(user, token string) response {
+	return jsonResponse(http.StatusOK, map[string]string{"reset": "done", "recoveryToken": user + "." + token})
+}
+
+// issueStartOverToken replaces the attempt r (at its version) with a token that finishes the
+// start-over; 400 invalid_code when another request changed the attempt first.
+func (h *Handler) issueStartOverToken(ctx context.Context, user string, r store.Recovery) (string, *response) {
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
-		return internal(err)
+		res := internal(err)
+		return "", &res
 	}
 	token := base64.RawURLEncoding.EncodeToString(secret)
 	now := h.Now().UTC()
@@ -152,11 +169,13 @@ func (h *Handler) startOverToken(ctx context.Context, user string, r store.Recov
 		MFAProven: true, StartOver: true, StartOverReadyUntil: r.StartOverReadyUntil,
 	}
 	if err := h.Store.PutRecovery(ctx, user, r.Version, next); errors.Is(err, store.ErrConflict) {
-		return errorResponse(http.StatusBadRequest, "invalid_code")
+		res := errorResponse(http.StatusBadRequest, "invalid_code")
+		return "", &res
 	} else if err != nil {
-		return internal(err)
+		res := internal(err)
+		return "", &res
 	}
-	return jsonResponse(http.StatusOK, map[string]string{"reset": "done", "recoveryToken": user + "." + token})
+	return token, nil
 }
 
 // startOverWait starts the timed start-over (no authenticator). As for /recovery/request-wait,
@@ -267,7 +286,10 @@ func (h *Handler) finishStartOver(ctx context.Context, user string) *response {
 			return &res
 		}
 	}
-	if err := h.runStartOver(ctx, user); err != nil {
+	if err := h.runStartOver(ctx, user); errors.Is(err, store.ErrExists) {
+		res := errorResponse(http.StatusConflict, "change_in_progress")
+		return &res
+	} else if err != nil {
 		res := internal(err)
 		return &res
 	}
@@ -290,7 +312,10 @@ func (h *Handler) runStartOver(ctx context.Context, user string) error {
 	if err != nil {
 		return fmt.Errorf("sessions not ended for a start-over: %w", err)
 	}
-	return h.Store.StartOver(ctx, user)
+	// A master password change that is still running could write or roll back Cognito after
+	// the new password is set: the start-over waits for it (409 change_in_progress, or the
+	// timer's retry) instead of removing its slot.
+	return h.Store.StartOver(ctx, user, h.Now().UTC().Add(-changeStale).Format(time.RFC3339Nano))
 }
 
 // readyStartOver runs a claimed startOver reset when its timer fires: the account is emptied,
@@ -330,9 +355,12 @@ func (h *Handler) completeStartOver(ctx context.Context, token, user string, r s
 		return *res
 	}
 	if err := h.Passwords.SetPassword(ctx, user, authHash); err != nil {
+		h.releaseCompletion(ctx, user, r)
 		return internal(err)
 	}
-	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil && !errors.Is(err, store.ErrConflict) {
+	// This request holds the completion lease, so the record is still at the version it wrote.
+	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil {
+		h.releaseCompletion(ctx, user, r)
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
