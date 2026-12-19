@@ -69,8 +69,14 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 		}
 		return internal(fmt.Errorf("recovery wait email not sent: %w", err))
 	}
-	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil && !errors.Is(err, store.ErrConflict) {
-		slog.ErrorContext(ctx, "recovery token not removed", "error", err)
+	// Using up the token is part of accepting: a token left valid could start the wait again
+	// after the owner cancels it. If it cannot be removed the reset stops and 500 lets the same
+	// request run again.
+	if err := h.useUpRecoveryToken(ctx, body.RecoveryToken, user, r); err != nil {
+		if cerr := h.Resets.Cancel(ctx, user, pending); cerr != nil {
+			slog.ErrorContext(ctx, "recovery wait not stopped after the token stayed", "error", cerr)
+		}
+		return internal(fmt.Errorf("recovery token not used up: %w", err))
 	}
 	return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
 }
@@ -114,4 +120,27 @@ func (h *Handler) tellLink(ctx context.Context, email, subject, text, link strin
 	if err := h.notifyLink(ctx, email, subject, text, link); err != nil {
 		slog.ErrorContext(ctx, "notice not sent", "subject", subject, "error", err)
 	}
+}
+
+// useUpRecoveryToken deletes the recovery record that holds token. When the record changed
+// since it was read, it is read again: a record that no longer holds the token is fine (the
+// token is already unusable); one that still does is deleted at its new version.
+func (h *Handler) useUpRecoveryToken(ctx context.Context, token, user string, r store.Recovery) error {
+	for try := 0; try < 3; try++ {
+		err := h.Store.DeleteRecovery(ctx, user, r.Version)
+		if err == nil || errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+		var res *response
+		if _, r, res = h.recoveryAttempt(ctx, token); res != nil {
+			if res.StatusCode >= 500 {
+				return errors.New("recovery record not read")
+			}
+			return nil
+		}
+	}
+	return errors.New("recovery record kept changing")
 }
