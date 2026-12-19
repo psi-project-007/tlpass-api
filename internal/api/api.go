@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/psi-project-007/tlpass-api/internal/mail"
+	"github.com/psi-project-007/tlpass-api/internal/reset"
 	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/verify"
@@ -39,6 +40,11 @@ type Handler struct {
 	// FaultSwitch lets a change to a .test address ask for a failure after the Cognito step.
 	// Only dev (FAULT_AFTER_COGNITO=on) and local runs turn it on, never production.
 	FaultSwitch bool
+	// MFA and Resets turn on the lost MFA device paths (TLP-008); PortalURL starts the
+	// cancel link in the email.
+	MFA       MFAAdmin
+	Resets    *reset.Pending
+	PortalURL string
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -56,6 +62,10 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	"POST /verify-email":        (*Handler).verifyEmail,
 	"POST /verify-email/resend": (*Handler).resendCode,
 	"GET /test-inbox":           (*Handler).testInbox,
+
+	// TLP-008 lost MFA device.
+	"POST /mfa/reset":    (*Handler).mfaReset,
+	"POST /reset/cancel": (*Handler).cancelResetByLink,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response
@@ -83,6 +93,9 @@ var routes = map[string]route{
 	// TLP-007 master password change.
 	"PUT /profile/master-password":          (*Handler).changeMasterPassword,
 	"POST /profile/master-password/promote": (*Handler).promoteMasterPassword,
+
+	// TLP-008 pending reset banner.
+	"DELETE /profile/pending-reset": (*Handler).cancelPendingReset,
 }
 
 // Handle is the Lambda entry point. Whatever a route returns, the response goes out with

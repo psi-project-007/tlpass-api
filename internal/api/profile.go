@@ -40,6 +40,9 @@ type profileView struct {
 	// RecoveryKeyRequired is true until the recovery key is confirmed (TLP-037).
 	RecoveryKeyRequired bool   `json:"recoveryKeyRequired"`
 	EmailVerifiedAt     string `json:"emailVerifiedAt"`
+	// PendingReset is a timed reset waiting to complete (TLP-008): its type and completesAt,
+	// for the banner every logged-in session shows.
+	PendingReset *store.PendingReset `json:"pendingReset,omitempty"`
 }
 
 // validKDF refuses an unknown type or anything below the tlpass-crypto minimums (DEC-019).
@@ -63,6 +66,7 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 		EmailVerifiedAt:     p.EmailVerifiedAt,
 	}
 	view.Slots.Master = p.Slots.Master
+	view.PendingReset = p.PendingReset
 	view.Slots.MasterPending = p.Slots.MasterPending
 	return jsonResponse(http.StatusOK, view)
 }

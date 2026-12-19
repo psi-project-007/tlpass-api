@@ -1,0 +1,155 @@
+// Package reset runs the resets that wait before they complete (TLP-008, TPASS-149): a
+// pending reset is stored on the profile and a one-time EventBridge Scheduler timer fires the
+// API Lambda when the wait is over. Cancelling removes the record first, so a timer that fires
+// late finds nothing to complete. Used by TLP-008 (mfa) and later by TLP-039 and TLP-042.
+package reset
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// TypeMFA removes the TOTP device (TLP-008).
+const TypeMFA = "mfa"
+
+// DefaultWait is the wait in production; dev sets RESET_WAIT (for example 2m) for the e2e tests.
+const DefaultWait = 72 * time.Hour
+
+// Timers creates and deletes one-time timers. In AWS it is EventBridge Scheduler (Scheduler).
+type Timers interface {
+	// Create sets a timer that delivers input to the API Lambda at the given time.
+	Create(ctx context.Context, name string, at time.Time, input []byte) error
+	// Delete removes a timer; one that no longer exists is not an error.
+	Delete(ctx context.Context, name string) error
+}
+
+// Fired is what a timer delivers to the API Lambda.
+type Fired struct {
+	UserID       string `json:"userId"`
+	Type         string `json:"type"`
+	ScheduleName string `json:"scheduleName"`
+}
+
+// Event is the Lambda payload of a timer: {"tlpassReset": {...}}. An API Gateway request
+// never has that key.
+type Event struct {
+	Reset *Fired `json:"tlpassReset"`
+}
+
+// Pending starts, cancels and claims pending resets.
+type Pending struct {
+	Store  store.Store
+	Timers Timers
+	Now    func() time.Time
+	// Wait is how long a reset waits; 0 means DefaultWait.
+	Wait time.Duration
+}
+
+func (p *Pending) wait() time.Duration {
+	if p.Wait > 0 {
+		return p.Wait
+	}
+	return DefaultWait
+}
+
+// ErrPending means a reset is already waiting for this account.
+var ErrPending = store.ErrExists
+
+// Start stores a pending reset of this type and sets its timer. It returns the record and the
+// cancel token for the email link; only the token's SHA-256 is stored. A reset already
+// pending gives ErrPending. When the timer cannot be set, the record is removed again.
+func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingReset, string, error) {
+	secret := make([]byte, 32)
+	nonce := make([]byte, 4)
+	if _, err := rand.Read(secret); err != nil {
+		return store.PendingReset{}, "", err
+	}
+	if _, err := rand.Read(nonce); err != nil {
+		return store.PendingReset{}, "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(secret)
+	now := p.Now().UTC().Truncate(time.Second)
+	at := now.Add(p.wait())
+	r := store.PendingReset{
+		Type: typ,
+		// Named after the type and the user; the nonce keeps a later reset from answering to
+		// an older timer.
+		ScheduleName:    typ + "-" + userID + "-" + hex.EncodeToString(nonce),
+		StartedAt:       now.Format(time.RFC3339),
+		CompletesAt:     at.Format(time.RFC3339),
+		CancelTokenHash: hashToken(token),
+	}
+	if err := p.Store.StartPendingReset(ctx, userID, r); err != nil {
+		return store.PendingReset{}, "", err
+	}
+	input, _ := json.Marshal(Event{Reset: &Fired{UserID: userID, Type: typ, ScheduleName: r.ScheduleName}})
+	if err := p.Timers.Create(ctx, r.ScheduleName, at, input); err != nil {
+		if clearErr := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); clearErr != nil {
+			slog.ErrorContext(ctx, "pending reset without a timer", "error", clearErr)
+		}
+		return store.PendingReset{}, "", err
+	}
+	return r, token, nil
+}
+
+// TokenMatches compares the SHA-256 of a cancel token with the stored hash in constant time.
+func TokenMatches(r *store.PendingReset, token string) bool {
+	return r != nil && token != "" && subtle.ConstantTimeCompare([]byte(hashToken(token)), []byte(r.CancelTokenHash)) == 1
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Cancel removes the reset's timer, then the pending reset (TPASS-150 AC3). The timer goes
+// first: if deleting it fails, the error is returned and the reset stays pending, so the same
+// cancel can be sent again. ErrNotFound when that reset is no longer pending (completed or
+// cancelled); a timer already gone is not an error.
+func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingReset) error {
+	if err := p.Timers.Delete(ctx, r.ScheduleName); err != nil {
+		return fmt.Errorf("reset timer not deleted: %w", err)
+	}
+	return p.Store.ClearPendingReset(ctx, userID, r.ScheduleName)
+}
+
+// Claim takes a fired reset for completion: true only if the profile still holds the pending
+// reset with this schedule name, which is removed in the same step, so a cancel that came
+// first wins and a timer that fires twice completes once.
+func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool, error) {
+	prof, err := p.profile(ctx, f.UserID)
+	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type {
+		return store.PendingReset{}, false, err
+	}
+	r := *prof.PendingReset
+	err = p.Store.ClearPendingReset(ctx, f.UserID, f.ScheduleName)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.PendingReset{}, false, nil
+	}
+	return r, err == nil, err
+}
+
+// Restore puts back a claimed reset whose completion failed, so the Lambda's retry of the
+// same event can complete it.
+func (p *Pending) Restore(ctx context.Context, userID string, r store.PendingReset) error {
+	return p.Store.StartPendingReset(ctx, userID, r)
+}
+
+func (p *Pending) profile(ctx context.Context, userID string) (store.Profile, error) {
+	prof, err := p.Store.GetProfile(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return prof, nil
+	}
+	return prof, err
+}

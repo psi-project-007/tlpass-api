@@ -60,6 +60,8 @@ type Profile struct {
 	// MasterPendingSetAt is when the pending master slot was stored; a change that started
 	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
+	// ResetState holds the MFA and recovery reset fields (TLP-008), see reset.go.
+	ResetState
 }
 
 // Lockout holds the server-side attempt counters on the profile, so reloading the page
@@ -122,6 +124,7 @@ type SincePos struct {
 
 type Store interface {
 	MasterStore
+	ResetStore
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
 	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
 	GetProfile(ctx context.Context, userID string) (Profile, error)
