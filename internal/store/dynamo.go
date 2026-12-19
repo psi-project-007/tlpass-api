@@ -216,19 +216,35 @@ func (d *Dynamo) ConfirmRecovery(ctx context.Context, userID, at string) error {
 // ReplaceRecovery replaces the recovery slot and the verifier hash and removes
 // recoveryConfirmedAt in one UpdateItem, so the old words stop working at once (TLP-040).
 func (d *Dynamo) ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error {
-	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                &d.Table,
-		Key:                      key(userPK(userID), profileSK),
-		UpdateExpression:         aws.String("SET slots.#r = :slot, recoveryVerifier = :verifier REMOVE recoveryConfirmedAt"),
-		ConditionExpression:      aws.String("attribute_exists(slots)"),
-		ExpressionAttributeNames: map[string]string{"#r": "recovery"},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":slot":     &types.AttributeValueMemberS{Value: slot},
-			":verifier": &types.AttributeValueMemberS{Value: verifierHash},
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Update: &types.Update{
+				TableName:                &d.Table,
+				Key:                      key(userPK(userID), profileSK),
+				UpdateExpression:         aws.String("SET slots.#r = :slot, recoveryVerifier = :verifier REMOVE recoveryConfirmedAt"),
+				ConditionExpression:      aws.String("attribute_exists(slots)"),
+				ExpressionAttributeNames: map[string]string{"#r": "recovery"},
+				ExpressionAttributeValues: map[string]types.AttributeValue{
+					":slot":     &types.AttributeValueMemberS{Value: slot},
+					":verifier": &types.AttributeValueMemberS{Value: verifierHash},
+				},
+			}},
+			// The old words' recovery attempt and its token end with them (TLP-038).
+			{Delete: &types.Delete{
+				TableName:           &d.Table,
+				Key:                 key(userPK(userID), recoverySK),
+				ConditionExpression: aws.String("attribute_not_exists(completingHash)"),
+			}},
 		},
 	})
-	if isConditionFailed(err) {
-		return ErrNotFound
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+		switch {
+		case aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed":
+			return ErrNotFound
+		case aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed":
+			return ErrExists
+		}
 	}
 	return err
 }

@@ -143,7 +143,9 @@ type Store interface {
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
 	// ReplaceRecovery sets a new recovery slot and verifier hash in one write and removes
-	// recoveryConfirmedAt (TLP-040); ErrNotFound unless the vault is set up.
+	// recoveryConfirmedAt (TLP-040); ErrNotFound unless the vault is set up. The same write
+	// deletes the RECOVERY record, so a recovery token the old words got stops working
+	// (TLP-038); ErrExists, with nothing changed, while a recovery completion has claimed it.
 	ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error

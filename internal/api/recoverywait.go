@@ -87,6 +87,9 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 		if errors.Is(err, errCompletionClaimed) {
 			return errorResponse(http.StatusConflict, "recovery_in_progress")
 		}
+		if errors.Is(err, errTokenGone) {
+			return errorResponse(http.StatusForbidden, "invalid_token")
+		}
 		return internal(fmt.Errorf("recovery token not used up: %w", err))
 	}
 	return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
@@ -140,18 +143,26 @@ func (h *Handler) tellLink(ctx context.Context, email, subject, text, link strin
 // errCompletionClaimed: a recovery completion claimed the token, so it is not used up here.
 var errCompletionClaimed = errors.New("recovery completion claimed the token")
 
+// errTokenGone: another request used the token up (a completion), or it was replaced or ended
+// (a new code, a new recovery key), after this request checked it. The wait was not
+// authorized by a live token, so it must not go on.
+var errTokenGone = errors.New("recovery token used up by another request")
+
 // useUpRecoveryToken deletes the recovery record that holds token. When the record changed
-// since it was read, it is read again: a record that no longer holds the token is fine (the
-// token is already unusable); one that still does is deleted at its new version, unless a
-// completion has claimed it meanwhile (errCompletionClaimed: that completion keeps it).
+// since it was read, it is read again: a record that still holds the token is deleted at its
+// new version, unless a completion has claimed it meanwhile (errCompletionClaimed: that
+// completion keeps it); one that no longer does gives errTokenGone.
 func (h *Handler) useUpRecoveryToken(ctx context.Context, token, user string, r store.Recovery) error {
 	for try := 0; try < 3; try++ {
 		if completionClaimed(r, h.Now()) {
 			return errCompletionClaimed
 		}
 		err := h.Store.DeleteRecovery(ctx, user, r.Version)
-		if err == nil || errors.Is(err, store.ErrNotFound) {
+		if err == nil {
 			return nil
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return errTokenGone
 		}
 		if !errors.Is(err, store.ErrConflict) {
 			return err
@@ -161,7 +172,7 @@ func (h *Handler) useUpRecoveryToken(ctx context.Context, token, user string, r 
 			if res.StatusCode >= 500 {
 				return errors.New("recovery record not read")
 			}
-			return nil
+			return errTokenGone
 		}
 	}
 	return errors.New("recovery record kept changing")
