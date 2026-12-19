@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -18,7 +19,8 @@ import (
 // first names its own slot, so an overlapping change cannot promote or clear another's slot.
 type MasterStore interface {
 	// SetPendingMaster stores the new master slot as slots.masterPending with
-	// masterPendingSetAt = at. ErrExists while another change's pending slot was set after
+	// masterPendingSetAt = at. ErrExists while a recovery completion holds a claim
+	// (Recovery.CompletionClaimed), or while another change's pending slot was set after
 	// staleBefore; an older one (a change that stopped half-way) is replaced. ErrNotFound if
 	// the vault is not set up.
 	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error
@@ -39,6 +41,9 @@ func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefo
 		return ErrNotFound
 	}
 	if p.Slots.MasterPending != "" && p.MasterPendingSetAt >= staleBefore {
+		return ErrExists
+	}
+	if r, ok := m.recoveries().Load(userID); ok && r.(Recovery).CompletionClaimed(clock(at)) {
 		return ErrExists
 	}
 	p.Slots.MasterPending, p.MasterPendingSetAt = slot, at
@@ -91,23 +96,47 @@ func (d *Dynamo) updateProfile(ctx context.Context, userID, update, cond string,
 
 func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error {
 	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:        &d.Table,
-		Key:              key(userPK(userID), profileSK),
-		UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at"),
-		ConditionExpression: aws.String("attribute_exists(slots.master) AND " +
-			"(attribute_not_exists(slots.masterPending) OR attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
-		ExpressionAttributeValues:           map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore)},
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
-	})
-	var failed *types.ConditionalCheckFailedException
-	if errors.As(err, &failed) {
-		if _, ok := failed.Item["slots"]; ok {
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		{Update: &types.Update{
+			TableName:        &d.Table,
+			Key:              key(userPK(userID), profileSK),
+			UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at"),
+			ConditionExpression: aws.String("attribute_exists(slots.master) AND " +
+				"(attribute_not_exists(slots.masterPending) OR attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
+			ExpressionAttributeValues:           map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore)},
+			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		}},
+		// A recovery completion that claimed its token writes the slot and the Cognito password
+		// itself; a change must not run beside it (Recovery.CompletionClaimed).
+		{ConditionCheck: &types.ConditionCheck{
+			TableName:                 &d.Table,
+			Key:                       key(userPK(userID), recoverySK),
+			ConditionExpression:       aws.String("attribute_not_exists(completingHash) OR tokenExpiresAt <= :now"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{":now": str(clock(at).Format(time.RFC3339))},
+		}},
+	}})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+		if aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
 			return ErrExists
 		}
-		return ErrNotFound
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			if _, ok := tce.CancellationReasons[0].Item["slots"]; ok {
+				return ErrExists
+			}
+			return ErrNotFound
+		}
 	}
 	return err
+}
+
+// clock reads a change's start time (at, RFC 3339), so the claim check uses the caller's clock;
+// a time it cannot read counts as now.
+func clock(at string) time.Time {
+	if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
+		return t.UTC()
+	}
+	return time.Now().UTC()
 }
 
 // pendingIs is the condition that the pending slot is still the given one ("" for any).

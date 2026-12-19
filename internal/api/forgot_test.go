@@ -424,3 +424,112 @@ func TestRecoveryCodeKeepsAClaimedCompletion(t *testing.T) {
 		t.Fatalf("retry after a new code was asked: %d %v", s, res)
 	}
 }
+
+// A recovery does not remove the pending slot of a master password change that is still
+// running (it could still set or roll back the Cognito password): 409 change_in_progress, with
+// nothing changed and the token kept, and the same request finishes once that change has
+// gone stale. The other way round, a change does not start beside a claimed completion
+// (store TestRecoveryRecordContract). Fake data.
+func TestRecoveryWaitsForARunningPasswordChange(t *testing.T) {
+	h, _, cognito, now := recoveryHandler(t)
+	ctx := context.Background()
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	at := now.UTC()
+	if err := h.Store.SetPendingMaster(ctx, userA, "running", at.Format(time.RFC3339Nano), at.Add(-changeStale).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("beside a running change: %d %v", s, res)
+	}
+	p, _ := h.Store.GetProfile(ctx, userA)
+	if len(cognito.set) != 0 || p.Slots.MasterPending != "running" || p.Slots.Master == newSlot2 {
+		t.Fatalf("changed anyway: passwords %v, profile %+v", cognito.set, p.Slots)
+	}
+	*now = now.Add(changeStale + time.Second)
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("after the change went stale: %d %v", s, res)
+	}
+	p, _ = h.Store.GetProfile(ctx, userA)
+	if len(cognito.set) != 1 || cognito.set[0] != newHash || p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" {
+		t.Fatalf("passwords %v, profile %+v", cognito.set, p.Slots)
+	}
+}
+
+// A new code is not sent over a /recovery/mfa request that is proving MFA now: its claim
+// stays, so no second attempt can run beside it. Fake data.
+func TestRecoveryCodeKeepsALiveMFAClaim(t *testing.T) {
+	h, admin, _, now := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	var inner int
+	// MFA starts more than a minute after the code was sent, so a new code may be asked.
+	*now = now.Add(recoveryResendGap + time.Second)
+	h.Recovery = &nestedAdmin{fakeRecoveryAdmin: admin, during: func() {
+		if s, _ := call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": mfaEmail}), nil, nil); s != http.StatusAccepted {
+			t.Errorf("start: %d", s)
+		}
+		code, _ := h.Store.GetTestCode(context.Background(), mfaEmail, h.Now())
+		inner, _ = verifyRecovery(t, h, code, rightKey)
+	}}
+	if s, res := recoveryMFA(t, h, token, rightTOTP); s != http.StatusOK {
+		t.Fatalf("first: %d %v", s, res)
+	}
+	if inner == http.StatusOK {
+		t.Fatal("a second attempt started beside the MFA claim")
+	}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("complete: %d", s)
+	}
+}
+
+// racingStore lets the wrong-code counter lose its first write to a parallel wrong try.
+type racingStore struct {
+	store.Store
+	race func()
+}
+
+func (r *racingStore) PutRecovery(ctx context.Context, user string, prev int, rec store.Recovery) error {
+	if f := r.race; f != nil {
+		r.race = nil
+		f()
+	}
+	return r.Store.PutRecovery(ctx, user, prev, rec)
+}
+
+// Parallel wrong codes each count, so the fifth wrong try locks the code however they
+// interleave. Fake data.
+func TestRecoveryCountsParallelWrongCodes(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	code := startRecovery(t, h)
+	wrong := "000000"
+	if code == wrong {
+		wrong = "111111"
+	}
+	base := h.Store
+	rs := &racingStore{Store: base}
+	h.Store = rs
+	for i := 0; i < 2; i++ {
+		rs.race = func() {
+			h.Store = base
+			if s, _ := verifyRecovery(t, h, wrong, rightKey); s != http.StatusBadRequest {
+				t.Errorf("parallel wrong code: %d", s)
+			}
+			h.Store = rs
+		}
+		if s, _ := verifyRecovery(t, h, wrong, rightKey); s != http.StatusBadRequest {
+			t.Fatalf("wrong code %d", i)
+		}
+	}
+	r, _ := base.GetRecovery(context.Background(), userA)
+	if r.CodeAttempts != 4 {
+		t.Fatalf("counted %d of 4 wrong codes", r.CodeAttempts)
+	}
+	if s, res := verifyRecovery(t, h, wrong, rightKey); s != http.StatusTooManyRequests || res["error"] != "code_locked" {
+		t.Fatalf("fifth: %d %v", s, res)
+	}
+	if s, _ := verifyRecovery(t, h, code, rightKey); s != http.StatusTooManyRequests {
+		t.Fatalf("right code after the lock: %d", s)
+	}
+}

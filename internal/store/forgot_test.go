@@ -66,7 +66,12 @@ func TestRecoveryRecordContract(t *testing.T) {
 			if err := s.SetPendingMaster(ctx, "rc1", "pending", "2026-12-19T10:02:00Z", "2026-12-19T10:01:00Z"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetRecoveredMaster(ctx, "rc1", "rce1", RecoveredMaster{KDF: newKDF, MasterSlot: "m2"}); err != nil {
+			// A change whose pending slot is newer than StaleBefore may still write Cognito: the
+			// recovery waits. A stale one is removed.
+			if err := s.SetRecoveredMaster(ctx, "rc1", "rce1", RecoveredMaster{KDF: newKDF, MasterSlot: "m2", StaleBefore: "2026-12-19T10:01:30Z"}); !errors.Is(err, ErrExists) {
+				t.Fatalf("over a running change: %v", err)
+			}
+			if err := s.SetRecoveredMaster(ctx, "rc1", "rce1", RecoveredMaster{KDF: newKDF, MasterSlot: "m2", StaleBefore: "2026-12-19T10:03:00Z"}); err != nil {
 				t.Fatal(err)
 			}
 			got2, err := s.GetProfile(ctx, "rc1")
@@ -77,8 +82,24 @@ func TestRecoveryRecordContract(t *testing.T) {
 			if k, err := s.GetPrelogin(ctx, "rce1"); err != nil || k != newKDF {
 				t.Fatalf("prelogin %+v %v", k, err)
 			}
-			if err := s.PutRecovery(ctx, "rc1", 0, r); err != nil {
+			// While a completion holds a live claim, no master password change starts; once the
+			// claimed token has expired, one may.
+			claimed := r
+			claimed.CompletingHash = "payload"
+			claimed.TokenExpiresAt = "2026-12-19T11:00:00Z"
+			if err := s.PutRecovery(ctx, "rc1", 0, claimed); err != nil {
 				t.Fatal(err)
+			}
+			if err := s.SetPendingMaster(ctx, "rc1", "p2", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z"); !errors.Is(err, ErrExists) {
+				t.Fatalf("change beside a claimed recovery: %v", err)
+			}
+			expired := claimed
+			expired.TokenExpiresAt = "2026-12-19T10:03:59Z"
+			if err := s.PutRecovery(ctx, "rc1", 1, expired); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetPendingMaster(ctx, "rc1", "p2", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z"); err != nil {
+				t.Fatalf("change after the claim expired: %v", err)
 			}
 			if err := s.DeleteAccountData(ctx, "rc1", "rce1"); err != nil {
 				t.Fatal(err)
