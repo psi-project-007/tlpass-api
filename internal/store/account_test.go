@@ -66,6 +66,14 @@ func TestDeleteAccountContract(t *testing.T) {
 			if all, err := s.ListSessions(ctx, "da1"); err != nil || len(all) != 1 {
 				t.Errorf("sessions are deleted last by the caller: %d %v", len(all), err)
 			}
+			// The same id signing up again (Cognito gives a new id; the offline build reuses it)
+			// starts without the deleted account's fence.
+			if err := s.CreateSignup(ctx, "da1", "dae1", "2026-12-19T12:00:00Z", Verification{}); err != nil {
+				t.Fatalf("sign up again: %v", err)
+			}
+			if err := s.CreateSession(ctx, "da1", Session{ID: "again", CreatedAt: "2026-12-19T12:00:00Z"}); err != nil {
+				t.Errorf("session after signing up again: %v", err)
+			}
 			if err := s.CreateSignup(ctx, "da2", "dae2", "2026-12-19T10:00:00Z", Verification{}); !errors.Is(err, ErrExists) {
 				t.Errorf("other account touched: %v", err)
 			}
