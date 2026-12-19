@@ -6,22 +6,22 @@ import (
 	"testing"
 )
 
-// TPASS-145: the pending master slot moves to slots.master only after it is marked as held
-// by Cognito; clearing removes it and its mark. Fake data only.
+// TPASS-145: one change at a time per account (a stale pending slot is replaced), and each
+// later step only acts on its own slot. Fake data only.
 func TestMasterStoreContract(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
-			if err := s.SetPendingMaster(ctx, "mp1", "new"); !errors.Is(err, ErrNotFound) {
+			if err := s.SetPendingMaster(ctx, "mp1", "new", "t10", "t09"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("no profile: %v", err)
 			}
-			if err := s.ClearPendingMaster(ctx, "mp1"); err != nil {
+			if err := s.ClearPendingMaster(ctx, "mp1", ""); err != nil {
 				t.Fatalf("clear without profile: %v", err)
 			}
 			if err := s.CreateSignup(ctx, "mp1", "mpe1", "2026-12-18T10:00:00Z", Verification{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPendingMaster(ctx, "mp1", "new"); !errors.Is(err, ErrNotFound) {
+			if err := s.SetPendingMaster(ctx, "mp1", "new", "t10", "t09"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("before setup: %v", err)
 			}
 			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "old", Recovery: "r"}, RecoveryVerifierHash: "h",
@@ -29,48 +29,50 @@ func TestMasterStoreContract(t *testing.T) {
 			if err := s.CreateProfile(ctx, "mp1", "mpe1", p); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.MarkPendingInCognito(ctx, "mp1", "t1"); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("mark with nothing pending: %v", err)
+			if err := s.PromotePendingMaster(ctx, "mp1", ""); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("promote with nothing pending: %v", err)
 			}
-			if err := s.SetPendingMaster(ctx, "mp1", "new"); err != nil {
+			if err := s.SetPendingMaster(ctx, "mp1", "a", "t10", "t09"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.PromotePendingMaster(ctx, "mp1"); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("promote unmarked: %v", err)
+			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "a" || got.MasterPendingSetAt != "t10" || got.Slots.Master != "old" {
+				t.Fatalf("pending %+v", got)
 			}
-			if err := s.MarkPendingInCognito(ctx, "mp1", "t1"); err != nil {
+			// A second change while the first is running is refused ...
+			if err := s.SetPendingMaster(ctx, "mp1", "b", "t11", "t10"); !errors.Is(err, ErrExists) {
+				t.Fatalf("overlapping change: %v", err)
+			}
+			// ... and steps naming another slot change nothing.
+			if err := s.PromotePendingMaster(ctx, "mp1", "b"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("promote another slot: %v", err)
+			}
+			if err := s.ClearPendingMaster(ctx, "mp1", "b"); err != nil {
 				t.Fatal(err)
 			}
-			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "new" || got.MasterPendingSetAt != "t1" || got.Slots.Master != "old" {
-				t.Fatalf("marked %+v", got)
+			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "a" {
+				t.Fatalf("cleared another slot %+v", got)
 			}
-			// A new change replaces the pending slot and drops the old mark.
-			if err := s.SetPendingMaster(ctx, "mp1", "newer"); err != nil {
+			// A pending slot older than staleBefore is from a change that stopped: replaced.
+			if err := s.SetPendingMaster(ctx, "mp1", "c", "t20", "t19"); err != nil {
+				t.Fatalf("stale pending: %v", err)
+			}
+			if err := s.ClearPendingMaster(ctx, "mp1", "c"); err != nil {
 				t.Fatal(err)
 			}
-			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "newer" || got.MasterPendingSetAt != "" {
-				t.Fatalf("replaced %+v", got)
-			}
-			if err := s.ClearPendingMaster(ctx, "mp1"); err != nil {
-				t.Fatal(err)
-			}
-			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "" || got.Slots.Master != "old" {
+			if got, _ := s.GetProfile(ctx, "mp1"); got.Slots.MasterPending != "" || got.MasterPendingSetAt != "" || got.Slots.Master != "old" {
 				t.Fatalf("cleared %+v", got)
 			}
-			if err := s.SetPendingMaster(ctx, "mp1", "newest"); err != nil {
+			if err := s.SetPendingMaster(ctx, "mp1", "d", "t30", "t29"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.MarkPendingInCognito(ctx, "mp1", "t2"); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.PromotePendingMaster(ctx, "mp1"); err != nil {
+			if err := s.PromotePendingMaster(ctx, "mp1", "d"); err != nil {
 				t.Fatal(err)
 			}
 			got, _ := s.GetProfile(ctx, "mp1")
-			if got.Slots.Master != "newest" || got.Slots.MasterPending != "" || got.MasterPendingSetAt != "" || got.Slots.Recovery != "r" {
+			if got.Slots.Master != "d" || got.Slots.MasterPending != "" || got.MasterPendingSetAt != "" || got.Slots.Recovery != "r" {
 				t.Fatalf("promoted %+v", got)
 			}
-			if err := s.PromotePendingMaster(ctx, "mp1"); !errors.Is(err, ErrNotFound) {
+			if err := s.PromotePendingMaster(ctx, "mp1", "d"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("promote twice: %v", err)
 			}
 		})

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -10,54 +11,46 @@ import (
 
 // MasterStore keeps the master slot in step with Cognito during a master password change
 // (TLP-007, TPASS-145). The order is: SetPendingMaster, Cognito gets the new Auth Hash,
-// MarkPendingInCognito, PromotePendingMaster. A failure at any step leaves a working login:
-// before the mark, slots.master still matches Cognito; after it, a login with the new
-// password can unwrap slots.masterPending and promote it.
+// PromotePendingMaster. The pending slot is visible from the start: if Cognito took the new
+// Auth Hash and every later step failed, a login with the new password opens the pending slot
+// and promotes it; if Cognito never took it, the new password cannot log in and slots.master
+// still matches the old one. One change runs at a time per account, and each step after the
+// first names its own slot, so an overlapping change cannot promote or clear another's slot.
 type MasterStore interface {
-	// SetPendingMaster stores the new master slot as slots.masterPending, replacing any
-	// earlier one and its mark; ErrNotFound if the vault is not set up.
-	SetPendingMaster(ctx context.Context, userID, slot string) error
-	// MarkPendingInCognito records that Cognito now holds the pending slot's Auth Hash;
-	// ErrNotFound when no slot is pending.
-	MarkPendingInCognito(ctx context.Context, userID, at string) error
-	// PromotePendingMaster moves a marked pending slot to slots.master; ErrNotFound when no
-	// marked slot is pending.
-	PromotePendingMaster(ctx context.Context, userID string) error
-	// ClearPendingMaster removes the pending slot and its mark, if any.
-	ClearPendingMaster(ctx context.Context, userID string) error
+	// SetPendingMaster stores the new master slot as slots.masterPending with
+	// masterPendingSetAt = at. ErrExists while another change's pending slot was set after
+	// staleBefore; an older one (a change that stopped half-way) is replaced. ErrNotFound if
+	// the vault is not set up.
+	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error
+	// PromotePendingMaster moves the pending slot to slots.master, only if it is still slot
+	// (any pending slot when slot is ""); ErrNotFound otherwise.
+	PromotePendingMaster(ctx context.Context, userID, slot string) error
+	// ClearPendingMaster removes the pending slot if it is still slot ("" for any).
+	ClearPendingMaster(ctx context.Context, userID, slot string) error
 }
 
 // ---- Memory ----
 
-func (m *Memory) SetPendingMaster(_ context.Context, userID, slot string) error {
+func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefore string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
 	if !ok || p.Slots.Master == "" {
 		return ErrNotFound
 	}
-	p.Slots.MasterPending, p.MasterPendingSetAt = slot, ""
-	m.profiles[userID] = p
-	return nil
-}
-
-func (m *Memory) MarkPendingInCognito(_ context.Context, userID, at string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p, ok := m.profiles[userID]
-	if !ok || p.Slots.MasterPending == "" {
-		return ErrNotFound
+	if p.Slots.MasterPending != "" && p.MasterPendingSetAt >= staleBefore {
+		return ErrExists
 	}
-	p.MasterPendingSetAt = at
+	p.Slots.MasterPending, p.MasterPendingSetAt = slot, at
 	m.profiles[userID] = p
 	return nil
 }
 
-func (m *Memory) PromotePendingMaster(_ context.Context, userID string) error {
+func (m *Memory) PromotePendingMaster(_ context.Context, userID, slot string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
-	if !ok || p.Slots.MasterPending == "" || p.MasterPendingSetAt == "" {
+	if !ok || p.Slots.MasterPending == "" || (slot != "" && p.Slots.MasterPending != slot) {
 		return ErrNotFound
 	}
 	p.Slots.Master, p.Slots.MasterPending, p.MasterPendingSetAt = p.Slots.MasterPending, "", ""
@@ -65,10 +58,10 @@ func (m *Memory) PromotePendingMaster(_ context.Context, userID string) error {
 	return nil
 }
 
-func (m *Memory) ClearPendingMaster(_ context.Context, userID string) error {
+func (m *Memory) ClearPendingMaster(_ context.Context, userID, slot string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p, ok := m.profiles[userID]; ok {
+	if p, ok := m.profiles[userID]; ok && (slot == "" || p.Slots.MasterPending == slot) {
 		p.Slots.MasterPending, p.MasterPendingSetAt = "", ""
 		m.profiles[userID] = p
 	}
@@ -96,24 +89,44 @@ func (d *Dynamo) updateProfile(ctx context.Context, userID, update, cond string,
 	return err
 }
 
-func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot string) error {
-	return d.updateProfile(ctx, userID, "SET slots.masterPending = :slot REMOVE masterPendingSetAt",
-		"attribute_exists(slots.master)", map[string]types.AttributeValue{":slot": &types.AttributeValueMemberS{Value: slot}})
+func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error {
+	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:        &d.Table,
+		Key:              key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at"),
+		ConditionExpression: aws.String("attribute_exists(slots.master) AND " +
+			"(attribute_not_exists(slots.masterPending) OR attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
+		ExpressionAttributeValues:           map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore)},
+		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	})
+	var failed *types.ConditionalCheckFailedException
+	if errors.As(err, &failed) {
+		if _, ok := failed.Item["slots"]; ok {
+			return ErrExists
+		}
+		return ErrNotFound
+	}
+	return err
 }
 
-func (d *Dynamo) MarkPendingInCognito(ctx context.Context, userID, at string) error {
-	return d.updateProfile(ctx, userID, "SET masterPendingSetAt = :at",
-		"attribute_exists(slots.masterPending)", map[string]types.AttributeValue{":at": &types.AttributeValueMemberS{Value: at}})
+// pendingIs is the condition that the pending slot is still the given one ("" for any).
+func pendingIs(slot string) (string, map[string]types.AttributeValue) {
+	if slot == "" {
+		return "attribute_exists(slots.masterPending)", nil
+	}
+	return "slots.masterPending = :slot", map[string]types.AttributeValue{":slot": &types.AttributeValueMemberS{Value: slot}}
 }
 
-func (d *Dynamo) PromotePendingMaster(ctx context.Context, userID string) error {
-	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending REMOVE slots.masterPending, masterPendingSetAt",
-		"attribute_exists(slots.masterPending) AND attribute_exists(masterPendingSetAt)", nil)
+func (d *Dynamo) PromotePendingMaster(ctx context.Context, userID, slot string) error {
+	cond, vals := pendingIs(slot)
+	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending REMOVE slots.masterPending, masterPendingSetAt", cond, vals)
 }
 
-func (d *Dynamo) ClearPendingMaster(ctx context.Context, userID string) error {
-	err := d.updateProfile(ctx, userID, "REMOVE slots.masterPending, masterPendingSetAt", "attribute_exists(slots)", nil)
-	if err == ErrNotFound {
+func (d *Dynamo) ClearPendingMaster(ctx context.Context, userID, slot string) error {
+	cond, vals := pendingIs(slot)
+	err := d.updateProfile(ctx, userID, "REMOVE slots.masterPending, masterPendingSetAt", cond, vals)
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	return err

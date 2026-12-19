@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
@@ -232,7 +233,8 @@ func TestMasterPasswordFailureAfterCognitoRollsBack(t *testing.T) {
 }
 
 // Sub-task AC2 and its note: when the rollback fails too, Cognito keeps the new Auth Hash and
-// the marked pending slot is shown, so a login with the new password unwraps and promotes it.
+// the pending slot is shown, so a login with the new password unwraps and promotes it. The
+// promote finishes the change: other sessions end and the email goes out.
 func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
 	h, cognito := masterHandler(t)
 	cognito.fail[2] = true
@@ -244,28 +246,122 @@ func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
 	if s != http.StatusOK || slots["master"] != oldSlot || slots["masterPending"] != newSlot2 {
 		t.Fatalf("profile: %d %v", s, res)
 	}
-	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(3600)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(3600)); s != http.StatusForbidden || res["error"] != "reauth_required" {
+		t.Fatalf("promote with an old sign-in: %d %v", s, res)
+	}
+	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
 		t.Fatalf("promote: %d %v", s, res)
+	}
+	if ids := liveSessions(t, h); len(ids) != 1 || ids[0] != "jti-here" {
+		t.Errorf("sessions left after the promote %v", ids)
+	}
+	if n := notes(t, h); len(n) != 1 || n[0] != masterChangedSubject {
+		t.Errorf("notes %v", n)
 	}
 	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "nothing_pending" {
 		t.Errorf("second promote: %d %v", s, res)
 	}
 }
 
-// A pending slot Cognito was never given (the change stopped before or at the Cognito step)
-// is not shown and cannot be promoted.
-func TestUnmarkedPendingSlotIsNeverPromoted(t *testing.T) {
-	h, _ := masterHandler(t)
-	if err := h.Store.SetPendingMaster(context.Background(), userA, newSlot2); err != nil {
+// One change at a time: while another change's pending slot is fresh, a second change is
+// refused before Cognito is called. A pending slot older than a minute is from a change that
+// stopped, and a new change replaces it.
+func TestMasterPasswordOneChangeAtATime(t *testing.T) {
+	h, cognito := masterHandler(t)
+	ctx := context.Background()
+	other := "v1.QQQQQQQQQQQQQQQQ.QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+	now := h.Now().UTC()
+	if err := h.Store.SetPendingMaster(ctx, userA, other, now.Add(-10*time.Second).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	if _, res := call(t, h, "GET /profile", "", nil, masterClaims(0)); res["slots"].(map[string]any)["masterPending"] != nil {
-		t.Errorf("unmarked pending slot shown: %v", res)
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("second change: %d %v", s, res)
 	}
-	if s, _ := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusConflict {
-		t.Errorf("promote: %d", s)
+	if len(cognito.set) != 0 || profileOf(t, h).Slots.MasterPending != other {
+		t.Fatalf("second change reached Cognito or replaced the slot: %v %+v", cognito.set, profileOf(t, h))
 	}
-	if profileOf(t, h).Slots.Master != oldSlot {
-		t.Error("master slot changed")
+	if err := h.Store.ClearPendingMaster(ctx, userA, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.SetPendingMaster(ctx, userA, other, now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("change after a stopped one: %d %v", s, res)
+	}
+	if p := profileOf(t, h); p.Slots.MasterPending != "" {
+		t.Errorf("pending slot left: %+v", p)
+	}
+}
+
+// A failure of the Cognito step clears only this change's own pending slot.
+func TestMasterPasswordFailureKeepsAnotherChangesSlot(t *testing.T) {
+	h, cognito := masterHandler(t)
+	cognito.fail[1] = true
+	if s, _ := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("change: %d", s)
+	}
+	// The store refuses to clear or promote a slot that is not the one named.
+	ctx := context.Background()
+	now := h.Now().UTC()
+	if err := h.Store.SetPendingMaster(ctx, userA, newSlot2, now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.ClearPendingMaster(ctx, userA, oldSlot); err != nil || profileOf(t, h).Slots.MasterPending != newSlot2 {
+		t.Errorf("cleared another change's slot: %v", err)
+	}
+	if err := h.Store.PromotePendingMaster(ctx, userA, oldSlot); err == nil {
+		t.Error("promoted another change's slot")
+	}
+}
+
+// failingFinish fails every session delete and every email, to show what the change reports
+// when the steps after it fail.
+type failingFinish struct{ store.Store }
+
+func (failingFinish) DeleteSession(context.Context, string, string) error {
+	return errors.New("table unavailable")
+}
+
+func (failingFinish) PutTestNote(context.Context, string, string, time.Time) error {
+	return errors.New("table unavailable")
+}
+
+// The change stands when ending other sessions or sending the email fails after retries: the
+// answer is still 200 with the new profile, and "incomplete" names what did not happen.
+func TestMasterPasswordReportsIncompleteSteps(t *testing.T) {
+	h, _ := masterHandler(t)
+	h.Store = failingFinish{h.Store}
+	s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0))
+	if s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("change: %d %v", s, res)
+	}
+	inc, _ := res["incomplete"].([]any)
+	if len(inc) != 2 || inc[0] != "sessions" || inc[1] != "email" {
+		t.Errorf("incomplete %v", res["incomplete"])
+	}
+}
+
+// promotedFirst is a store where a login with the new password promotes the pending slot
+// between the Cognito step and this change's own promote.
+type promotedFirst struct{ store.Store }
+
+func (p promotedFirst) PromotePendingMaster(ctx context.Context, user, slot string) error {
+	if err := p.Store.PromotePendingMaster(ctx, user, ""); err != nil {
+		return err
+	}
+	return p.Store.PromotePendingMaster(ctx, user, slot)
+}
+
+// The change still succeeds, and Cognito keeps the new password, when a login promoted its
+// slot first.
+func TestMasterPasswordSlotPromotedByALogin(t *testing.T) {
+	h, cognito := masterHandler(t)
+	h.Store = promotedFirst{h.Store}
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("change: %d %v", s, res)
+	}
+	if len(cognito.set) != 1 {
+		t.Errorf("Cognito rolled back: %v", cognito.set)
 	}
 }

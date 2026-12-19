@@ -57,8 +57,8 @@ type Profile struct {
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	CreatedAt            string   `dynamodbav:"createdAt"`
 	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
-	// MasterPendingSetAt is set once Cognito holds the Auth Hash of slots.masterPending: only
-	// then may a login with the new password promote it (TLP-007).
+	// MasterPendingSetAt is when the pending master slot was stored; a change that started
+	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
 	// ResetState holds the MFA and recovery reset fields (TLP-008), see reset.go.
 	ResetState
@@ -148,6 +148,10 @@ type Store interface {
 	GetItem(ctx context.Context, userID, itemID string) (Item, error)
 	// CreateItem stores a new item at version 1; ErrExists if the id is taken.
 	CreateItem(ctx context.Context, userID string, it Item) error
+	// CreateItems stores up to 25 new items at version 1 (CSV import, TPASS-210), create-only like
+	// CreateItem. Ids already stored are left untouched and returned in existing. On an error, saved lists the items
+	// written before it, so the caller can report them.
+	CreateItems(ctx context.Context, userID string, items []Item) (saved []Item, existing []string, err error)
 	// UpdateItem replaces the item only if its stored version is it.Version-1.
 	// On a version mismatch it returns ErrConflict and the stored item.
 	UpdateItem(ctx context.Context, userID string, it Item) (Item, error)
@@ -168,6 +172,10 @@ type Store interface {
 	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
 	// already gone (another request ended it) or there is no profile.
 	EndWrongUnlocks(ctx context.Context, userID, sessionID string) error
+	// ClearWrongUnlocksFrom sets the count to 0 only while it is still at least seen, the
+	// count a request saw when its session turned out to be ended already. A count that was
+	// reset since and has grown again from other sessions' failures stays.
+	ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error
