@@ -45,6 +45,8 @@ func main() {
 	// MFA device paths (TLP-008). RESET_WAIT shortens the 72-hour wait on dev only.
 	if pool, client := os.Getenv("USER_POOL_ID"), os.Getenv("SERVER_CLIENT_ID"); pool != "" && client != "" && os.Getenv("RESET_SCHEDULE_GROUP") != "" {
 		h.MFA = &cognito.MFA{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool, ClientID: client}
+		// Forgot master password (TLP-038) proves the TOTP code with the same server-side client.
+		h.Recovery = &cognito.Recovery{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool, ClientID: client}
 		wait, _ := time.ParseDuration(os.Getenv("RESET_WAIT"))
 		h.Resets = &reset.Pending{Store: h.Store, Now: time.Now, Wait: wait, Timers: &reset.Scheduler{
 			Client:    scheduler.NewFromConfig(cfg),

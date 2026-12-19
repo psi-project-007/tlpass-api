@@ -158,8 +158,8 @@ type recoveryKeyBody struct {
 
 // replaceRecoveryKey stores a new recovery key (TLP-040, TPASS-230). The ID token must come
 // from a sign-in with MFA in the last 5 minutes (auth_time), or 403 reauth_required. One write
-// replaces the slot and the verifier hash, so the old words stop working at once, and clears
-// the confirmation: the vault routes wait until the new words are checked. An email to the
+// replaces the slot and the verifier hash, so the old words stop working at once, ends any
+// recovery attempt (and its token) the old words began, and clears the confirmation: the vault routes wait until the new words are checked. An email to the
 // token's address says the key changed; a token without an email claim gets 400
 // id_token_required.
 func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user string) response {
@@ -180,6 +180,10 @@ func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user stri
 	err := h.Store.ReplaceRecovery(ctx, user, body.RecoverySlot, hex.EncodeToString(sum[:]))
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
+	}
+	if errors.Is(err, store.ErrExists) {
+		// A forgotten-password recovery is completing; it ends this session anyway.
+		return errorResponse(http.StatusConflict, "recovery_in_progress")
 	}
 	if err != nil {
 		return internal(err)
