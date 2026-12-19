@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -143,17 +144,29 @@ func (h *Handler) startMFAReset(ctx context.Context, user, email string) respons
 	return jsonResponse(http.StatusAccepted, map[string]string{"reset": "pending", "completesAt": r.CompletesAt})
 }
 
-// finishMFAReset turns off the TOTP device, ends every session and tells the user.
+// finishMFAReset turns off the TOTP device, ends every session and tells the user. Every step
+// can run again: a failure to end the sessions (after retries) is returned, so the request
+// fails and can be sent again, and a timed reset is restored and its invoke retried. Old
+// sessions must not outlive a reset that a thief may have caused.
 func (h *Handler) finishMFAReset(ctx context.Context, user, email string) error {
 	if err := h.MFA.DisableMFA(ctx, user); err != nil {
 		return err
 	}
-	if err := h.deleteOtherSessions(ctx, user, ""); err != nil {
-		slog.ErrorContext(ctx, "sessions not ended after an MFA reset", "error", err)
+	var err error
+	for try := 0; try < 3; try++ {
+		if err = h.deleteOtherSessions(ctx, user, ""); err == nil {
+			break
+		}
 	}
-	h.tell(ctx, email, mfaResetSubject, "Two-step login on your TLPass account was reset. "+
-		"Codes from your old authenticator no longer work; the next login sets up a new one. "+
-		"If this was not you, contact support at once.")
+	if err != nil {
+		return fmt.Errorf("sessions not ended after an MFA reset: %w", err)
+	}
+	text := "Two-step login on your TLPass account was reset. " +
+		"Codes from your old authenticator no longer work; the next login sets up a new one. " +
+		"If this was not you, contact support at once."
+	if h.notify(ctx, email, mfaResetSubject, text) != nil {
+		h.tell(ctx, email, mfaResetSubject, text)
+	}
 	return nil
 }
 

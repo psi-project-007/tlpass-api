@@ -136,6 +136,24 @@ func TestMFAResetWithRecoveryKey(t *testing.T) {
 	}
 }
 
+// Old sessions must not outlive a reset: when they cannot be ended, the request fails and can
+// be sent again, which finishes the job.
+func TestMFAResetFailsWhileSessionsStay(t *testing.T) {
+	h, mfa, _ := mfaHandler(t)
+	real := h.Store
+	h.Store = failingFinish{real}
+	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, rightKey), nil, nil); s != http.StatusInternalServerError {
+		t.Fatalf("reset with sessions left: %d", s)
+	}
+	h.Store = real
+	if s, res := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, rightKey), nil, nil); s != http.StatusOK || res["reset"] != "done" {
+		t.Fatalf("reset again: %d %v", s, res)
+	}
+	if mfa.disabled != 2 || sessionCount(t, h) != 0 {
+		t.Fatalf("disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
+	}
+}
+
 // Story AC6, TPASS-148 AC2: an unknown email, a wrong password or a wrong key give the same
 // answer and change nothing; the 5th wrong key in a row blocks the path for an hour, with
 // one email, and then even the right key is refused until the hour is over.
