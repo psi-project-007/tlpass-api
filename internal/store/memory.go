@@ -142,7 +142,7 @@ func (m *Memory) UpdateSettings(_ context.Context, userID string, s Settings) er
 	return nil
 }
 
-func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string) (int, error) {
+func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string, since *string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
@@ -151,6 +151,9 @@ func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string) (int,
 	}
 	if slices.Contains(p.Lockout.WrongUnlockIDs, attempt) {
 		return p.Lockout.WrongUnlock, nil
+	}
+	if since != nil && *since != p.Lockout.LastReset {
+		return p.Lockout.WrongUnlock, ErrStaleReset
 	}
 	p.Lockout.WrongUnlock++
 	p.Lockout.WrongUnlockIDs = append(slices.Clone(p.Lockout.WrongUnlockIDs), attempt)
@@ -169,7 +172,7 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, at ti
 	}
 	m.resets[userID+"/"+reset] = true
 	if p, ok := m.profiles[userID]; ok {
-		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs, p.Lockout.LastReset = 0, nil, reset
 		m.profiles[userID] = p
 	}
 	return nil
