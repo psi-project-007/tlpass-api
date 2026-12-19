@@ -155,6 +155,16 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ tim
 	return nil
 }
 
+func (m *Memory) ClearWrongUnlocksFrom(_ context.Context, userID string, seen int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.profiles[userID]; ok && p.Lockout.WrongUnlock >= seen {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
 func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -346,6 +346,24 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 	return err
 }
 
+// ClearWrongUnlocksFrom is one conditional update: lockout.wrongUnlock >= seen.
+func (d *Dynamo) ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
+		ConditionExpression: aws.String("lockout.wrongUnlock >= :seen"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero": &types.AttributeValueMemberN{Value: "0"},
+			":seen": &types.AttributeValueMemberN{Value: strconv.Itoa(seen)},
+		},
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
+}
+
 // EndWrongUnlocks resets lockout.wrongUnlock and deletes the session in one transaction, so a
 // failure leaves both as they were and a retry still ends the session.
 func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string) error {

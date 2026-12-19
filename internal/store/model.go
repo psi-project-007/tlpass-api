@@ -159,6 +159,10 @@ type Store interface {
 	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
 	// already gone (another request ended it) or there is no profile.
 	EndWrongUnlocks(ctx context.Context, userID, sessionID string) error
+	// ClearWrongUnlocksFrom sets the count to 0 only while it is still at least seen, the
+	// count a request saw when its session turned out to be ended already. A count that was
+	// reset since and has grown again from other sessions' failures stays.
+	ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error
