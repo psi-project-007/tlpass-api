@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/reset"
+	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
 // TPASS-226, TPASS-227 tests (TLP-039, the authenticator is lost too). Fake data only.
@@ -215,5 +217,47 @@ func TestRecoveryWaitWithoutEmailKeepsTheToken(t *testing.T) {
 	w.mfa.failEmail = false
 	if s, res := requestWait(t, w.h, token); s != http.StatusAccepted {
 		t.Fatalf("retry: %d %v", s, res)
+	}
+}
+
+// failClear fails ClearPendingReset while fail is set, as a throttled table would.
+type failClear struct {
+	store.Store
+	fail *bool
+}
+
+func (f failClear) ClearPendingReset(ctx context.Context, user, name string) error {
+	if *f.fail {
+		return errors.New("throttled")
+	}
+	return f.Store.ClearPendingReset(ctx, user, name)
+}
+
+// Removing the ready recovery is part of completing it: a failure answers 500 and keeps the
+// token, the retry removes it, and /recovery/verify then asks for MFA again.
+func TestRecoveryCompleteEndsTheReadyRecovery(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	requestWait(t, w.h, res["recoveryToken"].(string))
+	w.fire(t)
+	*w.now = w.now.Add(time.Minute)
+	_, res = provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	fail := true
+	w.h.Store = failClear{w.h.Store, &fail}
+	if s, _ := completeRecovery(t, w.h, token); s != http.StatusInternalServerError {
+		t.Fatalf("failed cleanup: %d", s)
+	}
+	fail = false
+	if s, res := completeRecovery(t, w.h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if p, _ := w.h.Store.GetProfile(context.Background(), userA); p.PendingReset != nil {
+		t.Fatalf("ready recovery left: %+v", p.PendingReset)
+	}
+	*w.now = w.now.Add(time.Minute)
+	_, res = provenToken(t, w.h)
+	if res["waited"] != nil {
+		t.Fatalf("verify after completion still skips MFA: %v", res)
 	}
 }
