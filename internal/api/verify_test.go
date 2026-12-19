@@ -55,8 +55,8 @@ func TestSaveIsRefusedUntilTheEmailIsVerified(t *testing.T) {
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusForbidden || body["error"] != "email_unverified" {
 		t.Fatalf("before verification: %d %v", s, body)
 	}
-	if _, body := call(t, h, "GET /items", "", nil, claims); len(body["items"].([]any)) != 0 {
-		t.Fatalf("stored before verification: %v", body)
+	if items, _ := h.Store.ListItems(context.Background(), userA); len(items) != 0 {
+		t.Fatalf("stored before verification: %v", items)
 	}
 	if _, body := call(t, h, "GET /profile", "", nil, claims); body["emailVerifiedAt"] != "" {
 		t.Fatalf("profile says verified: %v", body)
@@ -65,6 +65,12 @@ func TestSaveIsRefusedUntilTheEmailIsVerified(t *testing.T) {
 	code := inbox(t, h, signupEmail)
 	if s := post(t, h, "POST /verify-email", `{"email":"`+signupEmail+`","code":"`+code+`"}`); s != http.StatusNoContent {
 		t.Fatalf("verify: %d", s)
+	}
+	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusForbidden || body["error"] != "recovery_unconfirmed" {
+		t.Fatalf("verified, recovery key not confirmed: %d %v", s, body)
+	}
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, claims); s != http.StatusNoContent {
+		t.Fatalf("confirm: %d", s)
 	}
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusCreated {
 		t.Fatalf("after verification: %d %v", s, body)
@@ -85,6 +91,7 @@ func TestVerifyBeforeVaultSetup(t *testing.T) {
 		t.Fatalf("verify: %d", s)
 	}
 	call(t, h, "POST /profile", profileJSON, nil, claims)
+	call(t, h, "POST /profile/recovery-confirmed", "", nil, claims)
 	create := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusCreated {
 		t.Fatalf("save: %d %v", s, body)

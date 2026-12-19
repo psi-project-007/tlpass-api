@@ -59,6 +59,7 @@ var routes = map[string]route{
 	"GET /profile":                     (*Handler).getProfile,
 	"POST /profile":                    (*Handler).createProfile,
 	"POST /profile/recovery-confirmed": (*Handler).confirmRecovery,
+	"PUT /profile/recovery-key":        (*Handler).replaceRecoveryKey,
 	"PUT /profile/settings":            (*Handler).updateSettings,
 	"GET /items":                       (*Handler).listItems,
 	"POST /items":                      (*Handler).createItem,
@@ -112,6 +113,13 @@ func (h *Handler) route(ctx context.Context, req request) (response, error) {
 			return errorResponse(http.StatusUnauthorized, "session_ended"), nil
 		}
 		return internal(err), nil
+	}
+	// Vault routes wait until the recovery key is confirmed (TPASS-217 AC2, TLP-040).
+	if strings.Contains(req.RouteKey, " /items") {
+		var res *response
+		if ctx, res = h.requireConfirmedVault(ctx, user, !strings.HasPrefix(req.RouteKey, "GET ")); res != nil {
+			return *res, nil
+		}
 	}
 	return fn(h, ctx, req, user), nil
 }
