@@ -69,6 +69,11 @@ type VerifyStore interface {
 	// address is normalized (trimmed, lower case).
 	PutTestCode(ctx context.Context, address, code string, at time.Time) error
 	GetTestCode(ctx context.Context, address string, now time.Time) (string, error)
+	// PutTestNote keeps the subject of a notification email (not a code) sent to a reserved
+	// .test address, as a TESTNOTE#<address> item for a day (TLP-018 AC4). GetTestNotes
+	// returns the subjects still within their day, oldest first.
+	PutTestNote(ctx context.Context, address, subject string, at time.Time) error
+	GetTestNotes(ctx context.Context, address string, now time.Time) ([]string, error)
 }
 
 // ---- Memory ----
@@ -231,6 +236,31 @@ func (m *Memory) GetTestCode(_ context.Context, address string, now time.Time) (
 		return "", ErrNotFound
 	}
 	return c.code, nil
+}
+
+func (m *Memory) PutTestNote(_ context.Context, address, subject string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := normalizeAddress(address)
+	m.testNotes[k] = append(m.testNotes[k], testNote{subject: subject, expires: at.Add(TestMailTTL)})
+	return nil
+}
+
+func (m *Memory) GetTestNotes(_ context.Context, address string, now time.Time) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []string{}
+	for _, n := range m.testNotes[normalizeAddress(address)] {
+		if now.Before(n.expires) {
+			out = append(out, n.subject)
+		}
+	}
+	return out, nil
+}
+
+type testNote struct {
+	subject string
+	expires time.Time
 }
 
 type testCode struct {
@@ -476,6 +506,64 @@ func isProfileKey(k map[string]types.AttributeValue) bool {
 }
 
 func testMailPK(address string) string { return "TESTMAIL#" + normalizeAddress(address) }
+
+func testNotePK(address string) string { return "TESTNOTE#" + normalizeAddress(address) }
+
+func (d *Dynamo) PutTestNote(ctx context.Context, address, subject string, at time.Time) error {
+	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &d.Table,
+		Item: withKey(map[string]types.AttributeValue{
+			"subject": &types.AttributeValueMemberS{Value: subject},
+			"ttl":     &types.AttributeValueMemberN{Value: strconv.FormatInt(at.Add(TestMailTTL).Unix(), 10)},
+		}, testNotePK(address), at.UTC().Format(time.RFC3339Nano)),
+	})
+	return err
+}
+
+// testNotePage limits each GetTestNotes page; tests set it to make several pages.
+var testNotePage int32
+
+// GetTestNotes reads only the unexpired range of the address's notes (sort keys from
+// now - TestMailTTL, a second early so a fraction cannot fall outside) and follows every page,
+// so a busy test address still returns its newest notices.
+func (d *Dynamo) GetTestNotes(ctx context.Context, address string, now time.Time) ([]string, error) {
+	since := now.UTC().Add(-TestMailTTL - time.Second).Format(time.RFC3339)
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND SK >= :since"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk":    &types.AttributeValueMemberS{Value: testNotePK(address)},
+			":since": &types.AttributeValueMemberS{Value: since},
+		},
+		ConsistentRead: aws.Bool(true),
+	}
+	if testNotePage > 0 {
+		in.Limit = aws.Int32(testNotePage)
+	}
+	out := []string{}
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, av := range res.Items {
+			var r struct {
+				Subject string `dynamodbav:"subject"`
+				TTL     int64  `dynamodbav:"ttl"`
+			}
+			if err := attributevalue.UnmarshalMap(av, &r); err != nil {
+				return nil, err
+			}
+			if r.TTL > now.Unix() {
+				out = append(out, r.Subject)
+			}
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
+	}
+}
 
 func (d *Dynamo) PutTestCode(ctx context.Context, address, code string, at time.Time) error {
 	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
