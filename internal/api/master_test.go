@@ -341,3 +341,27 @@ func TestMasterPasswordReportsIncompleteSteps(t *testing.T) {
 		t.Errorf("incomplete %v", res["incomplete"])
 	}
 }
+
+// promotedFirst is a store where a login with the new password promotes the pending slot
+// between the Cognito step and this change's own promote.
+type promotedFirst struct{ store.Store }
+
+func (p promotedFirst) PromotePendingMaster(ctx context.Context, user, slot string) error {
+	if err := p.Store.PromotePendingMaster(ctx, user, ""); err != nil {
+		return err
+	}
+	return p.Store.PromotePendingMaster(ctx, user, slot)
+}
+
+// The change still succeeds, and Cognito keeps the new password, when a login promoted its
+// slot first.
+func TestMasterPasswordSlotPromotedByALogin(t *testing.T) {
+	h, cognito := masterHandler(t)
+	h.Store = promotedFirst{h.Store}
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("change: %d %v", s, res)
+	}
+	if len(cognito.set) != 1 {
+		t.Errorf("Cognito rolled back: %v", cognito.set)
+	}
+}

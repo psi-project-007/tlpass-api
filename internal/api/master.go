@@ -108,6 +108,13 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 		err = errors.New("fault injected after the Cognito step")
 	} else {
 		err = h.Store.PromotePendingMaster(ctx, user, body.MasterSlot)
+		if errors.Is(err, store.ErrNotFound) {
+			// A login with the new password may have promoted this slot already (it is shown
+			// as pending while the change runs): then the change is done, not failed.
+			if p, perr := h.Store.GetProfile(ctx, user); perr == nil && p.Slots.Master == body.MasterSlot {
+				err = nil
+			}
+		}
 	}
 	if err != nil {
 		slog.Error("master password: slot not promoted", "err", err)
