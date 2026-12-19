@@ -26,7 +26,7 @@ const batchSize = 25
 func (d *Dynamo) DeleteAccountData(ctx context.Context, userID, emailHash string) error {
 	// No entry may be created once the keys are listed (see fence.go); the account is gone
 	// for good, so the fence stays a day.
-	if err := d.putFence(ctx, userID, time.Now().Add(24*time.Hour)); err != nil {
+	if err := d.putFence(ctx, userID, time.Now().Add(24*time.Hour), true); err != nil {
 		return err
 	}
 	in := &dynamodb.QueryInput{
@@ -102,7 +102,7 @@ func (d *Dynamo) deleteBatch(ctx context.Context, keys []map[string]types.Attrib
 func (m *Memory) DeleteAccountData(_ context.Context, userID, emailHash string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.putFence(userID, time.Now().Add(24*time.Hour))
+	m.putFence(userID, time.Now().Add(24*time.Hour), true)
 	delete(m.signups, userID)
 	delete(m.profiles, userID)
 	delete(m.verify, userID)
