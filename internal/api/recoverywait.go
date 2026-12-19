@@ -20,7 +20,8 @@ const (
 // recoveryRequestWait is POST /recovery/request-wait {recoveryToken} (TLP-039, TPASS-226): the
 // email code and the recovery key are proven, the authenticator is lost too. A recovery reset
 // starts with the shared timer (72 hours; dev RESET_WAIT), the email carries the one-click cancel
-// link, and signed-in sessions see it in GET /profile. The token is used up. 202 {completesAt};
+// link, and signed-in sessions see it in GET /profile. The token is used up once the email is
+// sent; if it cannot be sent the reset is cancelled and 500 keeps the token. 202 {completesAt};
 // 409 reset_pending while any reset waits.
 func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response {
 	var body struct {
@@ -36,6 +37,17 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 	if res != nil {
 		return *res
 	}
+	// A ready recovery that ran out of time no longer counts as a pending reset.
+	if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil && p.PendingReset.Ready &&
+		!p.PendingReset.ReadyRecovery(h.Now()) {
+		if err := h.Store.ClearPendingReset(ctx, user, p.PendingReset.ScheduleName); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return internal(err)
+		}
+	}
+	email, err := h.MFA.Email(ctx, user)
+	if err != nil || email == "" {
+		return internal(fmt.Errorf("no email for a recovery wait: %w", err))
+	}
 	pending, token, err := h.Resets.Start(ctx, user, reset.TypeRecovery)
 	if errors.Is(err, reset.ErrPending) {
 		if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {
@@ -46,17 +58,19 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 	if err != nil {
 		return internal(err)
 	}
+	link := h.PortalURL + "/reset/cancel#" + user + "." + token
+	text := "Someone asked to recover your TLPass account without its authenticator, using its recovery key. " +
+		"It completes at " + pending.CompletesAt + " (UTC). If this was not you, cancel it now: " + link
+	if err := h.notifyLink(ctx, email, recoveryWaitSubject, text, link); err != nil {
+		// Without the cancel email the owner might never hear of it: the reset stops and the
+		// token stays, so the same request can be tried again.
+		if cerr := h.Resets.Cancel(ctx, user, pending); cerr != nil {
+			slog.ErrorContext(ctx, "recovery wait not stopped after a failed email", "error", cerr)
+		}
+		return internal(fmt.Errorf("recovery wait email not sent: %w", err))
+	}
 	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil && !errors.Is(err, store.ErrConflict) {
 		slog.ErrorContext(ctx, "recovery token not removed", "error", err)
-	}
-	if email, err := h.MFA.Email(ctx, user); err == nil && email != "" {
-		link := h.PortalURL + "/reset/cancel#" + user + "." + token
-		text := "Someone asked to recover your TLPass account without its authenticator, using its recovery key. " +
-			"It completes at " + pending.CompletesAt + " (UTC). If this was not you, cancel it now: " + link
-		if err := h.notifyLink(ctx, email, recoveryWaitSubject, text, link); err != nil {
-			// The request stands; signed-in sessions show it and can cancel it.
-			slog.ErrorContext(ctx, "recovery wait email not sent", "error", err)
-		}
 	}
 	return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
 }

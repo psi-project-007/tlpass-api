@@ -136,7 +136,9 @@ func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingRese
 // first wins and a timer that fires twice completes once.
 func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool, error) {
 	prof, err := p.profile(ctx, f.UserID)
-	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type {
+	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type ||
+		prof.PendingReset.Ready {
+		// A ready reset already completed its wait: a redelivered timer event does nothing.
 		return store.PendingReset{}, false, err
 	}
 	r := *prof.PendingReset
