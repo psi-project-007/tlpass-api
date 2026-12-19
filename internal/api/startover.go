@@ -81,32 +81,38 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	}
 
 	if body.MFACode == "" {
-		pending, token, err := h.Resets.Start(ctx, user, reset.TypeStartOver)
-		if errors.Is(err, reset.ErrPending) {
-			// Another request may have started it since the profile was read.
-			if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {
-				return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": p.PendingReset.CompletesAt})
-			}
-			return errorResponse(http.StatusConflict, "reset_pending")
-		}
-		if err != nil {
-			return internal(err)
-		}
-		used := r
-		used.CodeHash = ""
-		if err := h.Store.PutRecovery(ctx, user, r.Version, used); err != nil && !errors.Is(err, store.ErrConflict) {
-			slog.ErrorContext(ctx, "start-over code not used up", "error", err)
-		}
-		link := h.PortalURL + "/reset/cancel#" + user + "." + token
-		h.tellLink(ctx, email, startOverWaitSubject, startOverRequestedTitle+"It happens at "+pending.CompletesAt+
-			" (UTC). If this was not you, cancel it now: "+link, link)
-		return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
+		return h.startOverWait(ctx, user, email, r)
 	}
 
 	if r.MFAAttempts >= maxRecoveryTries {
 		return errorResponse(http.StatusTooManyRequests, "mfa_locked")
 	}
+	// ProveMFA gives Cognito a temporary password, which a later step cannot undo. As in
+	// /recovery/mfa, one request at a time claims the attempt first (counted up front, with a
+	// short lease), so a parallel or delayed one is refused before it touches Cognito.
+	if mfaClaimLive(r, now) {
+		return errorResponse(http.StatusConflict, "mfa_in_progress")
+	}
+	claimed := r
+	claimed.MFAAttempts++
+	claimed.MFAClaimUntil = now.Add(mfaClaimLease).Format(time.RFC3339)
+	if err := h.Store.PutRecovery(ctx, user, r.Version, claimed); errors.Is(err, store.ErrConflict) {
+		return errorResponse(http.StatusConflict, "mfa_in_progress")
+	} else if err != nil {
+		return internal(err)
+	}
+	claimed.Version = r.Version + 1
 	ok, err := h.Recovery.ProveMFA(ctx, user, body.MFACode)
+	next := claimed
+	next.MFAClaimUntil = ""
+	if ok || err != nil {
+		next.MFAAttempts = r.MFAAttempts // only a wrong code counts
+	}
+	if perr := h.Store.PutRecovery(ctx, user, claimed.Version, next); errors.Is(perr, store.ErrConflict) {
+		return errorResponse(http.StatusBadRequest, "invalid_code")
+	} else if perr != nil {
+		return internal(perr)
+	}
 	if errors.Is(err, ErrNoMFADevice) {
 		return errorResponse(http.StatusConflict, "no_mfa_device")
 	}
@@ -114,11 +120,6 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		return internal(err)
 	}
 	if !ok {
-		next := r
-		next.MFAAttempts++
-		if err := h.Store.PutRecovery(ctx, user, r.Version, next); err != nil && !errors.Is(err, store.ErrConflict) {
-			return internal(err)
-		}
 		if next.MFAAttempts >= maxRecoveryTries {
 			return errorResponse(http.StatusTooManyRequests, "mfa_locked")
 		}
@@ -156,6 +157,67 @@ func (h *Handler) startOverToken(ctx context.Context, user string, r store.Recov
 		return internal(err)
 	}
 	return jsonResponse(http.StatusOK, map[string]string{"reset": "done", "recoveryToken": user + "." + token})
+}
+
+// startOverWait starts the timed start-over (no authenticator). As for /recovery/request-wait,
+// the warning email with the cancel link and using up the email code are both part of
+// accepting: if the email cannot be sent, or the code cannot be made unusable, the reset is
+// cancelled and 500 keeps the code for the same request to try again. A code left usable
+// could schedule the reset again after the owner cancels it.
+func (h *Handler) startOverWait(ctx context.Context, user, email string, r store.Recovery) response {
+	pending, token, err := h.Resets.Start(ctx, user, reset.TypeStartOver)
+	if errors.Is(err, reset.ErrPending) {
+		// Another request may have started it since the profile was read.
+		if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {
+			return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": p.PendingReset.CompletesAt})
+		}
+		return errorResponse(http.StatusConflict, "reset_pending")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	stop := func(why string, err error) response {
+		if cerr := h.Resets.Cancel(ctx, user, pending); cerr != nil {
+			slog.ErrorContext(ctx, "start-over wait not stopped", "after", why, "error", cerr)
+		}
+		return internal(fmt.Errorf("%s: %w", why, err))
+	}
+	link := h.PortalURL + "/reset/cancel#" + user + "." + token
+	if err := h.notifyLink(ctx, email, startOverWaitSubject, startOverRequestedTitle+"It happens at "+pending.CompletesAt+
+		" (UTC). If this was not you, cancel it now: "+link, link); err != nil {
+		return stop("start-over warning email not sent", err)
+	}
+	if err := h.useUpCode(ctx, user, r); err != nil {
+		return stop("start-over code not used up", err)
+	}
+	return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
+}
+
+// useUpCode removes the email code r holds. When the record changed since it was read (a
+// parallel wrong code, say), it is read again: a record that no longer holds that code is fine;
+// one that still does is written again at its new version.
+func (h *Handler) useUpCode(ctx context.Context, user string, r store.Recovery) error {
+	code := r.CodeHash
+	for try := 0; try < 5; try++ {
+		used := r
+		used.CodeHash = ""
+		err := h.Store.PutRecovery(ctx, user, r.Version, used)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+		if r, err = h.Store.GetRecovery(ctx, user); errors.Is(err, store.ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if r.CodeHash != code {
+			return nil
+		}
+	}
+	return errors.New("recovery record kept changing")
 }
 
 // markStartOverReady stores in the RECOVERY record that the email code alone may finish a

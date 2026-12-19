@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -342,5 +343,86 @@ func TestStartOverCompletionIsBoundToOnePassword(t *testing.T) {
 	}
 	if other != http.StatusConflict || otherRes["error"] != "recovery_in_progress" || len(cognito.set) != 1 || cognito.set[0] != newHash {
 		t.Fatalf("other: %d %v, passwords set %v", other, otherRes, cognito.set)
+	}
+}
+
+// Only one start-over request proves MFA at a time: a parallel one with the same code is
+// refused before it gives Cognito another temporary password. Fake data.
+func TestStartOverMFAIsOneAtATime(t *testing.T) {
+	h, admin, _, _ := recoveryHandler(t)
+	code := startRecovery(t, h)
+	var inner int
+	var innerRes map[string]any
+	h.Recovery = &nestedAdmin{fakeRecoveryAdmin: admin, during: func() { inner, innerRes = startOver(t, h, code, rightTOTP) }}
+	if s, res := startOver(t, h, code, rightTOTP); s != http.StatusOK {
+		t.Fatalf("first: %d %v", s, res)
+	}
+	if inner != http.StatusConflict || innerRes["error"] != "mfa_in_progress" || admin.temps != 1 {
+		t.Fatalf("parallel: %d %v, temporary passwords %d", inner, innerRes, admin.temps)
+	}
+}
+
+// failNote fails the test inbox's email notes while fail is set, as a mail outage would.
+type failNote struct {
+	store.Store
+	fail *bool
+}
+
+func (f failNote) PutTestNote(ctx context.Context, email, note string, at time.Time) error {
+	if *f.fail {
+		return errors.New("mail unavailable")
+	}
+	return f.Store.PutTestNote(ctx, email, note, at)
+}
+
+// failCodeUse fails the write that makes the email code unusable while fail is set.
+type failCodeUse struct {
+	store.Store
+	fail *bool
+}
+
+func (f failCodeUse) PutRecovery(ctx context.Context, user string, prev int, r store.Recovery) error {
+	if *f.fail && r.CodeHash == "" {
+		return errors.New("throttled")
+	}
+	return f.Store.PutRecovery(ctx, user, prev, r)
+}
+
+// Without the warning email (and its cancel link) or without using up the email code, the
+// timed start-over is not accepted: the reset and its timer are cancelled, 500 keeps the code,
+// and the same request succeeds once things work. Once accepted and cancelled, the same code
+// cannot schedule it again. Fake data.
+func TestStartOverWaitNeedsTheEmailAndUsesUpTheCode(t *testing.T) {
+	w := waitHandler(t)
+	code := startRecovery(t, w.h)
+	base := w.h.Store
+	fail := true
+	w.h.Store = failNote{base, &fail}
+	if s, _ := startOver(t, w.h, code, ""); s != http.StatusInternalServerError {
+		t.Fatalf("without the email: %d", s)
+	}
+	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
+		t.Fatalf("reset kept without its email: %+v %v", p.PendingReset, w.timers.set)
+	}
+	w.h.Store = failCodeUse{base, &fail}
+	if s, _ := startOver(t, w.h, code, ""); s != http.StatusInternalServerError {
+		t.Fatalf("code not used up: %d", s)
+	}
+	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
+		t.Fatalf("reset kept with the code usable: %+v %v", p.PendingReset, w.timers.set)
+	}
+	fail = false
+	if s, res := startOver(t, w.h, code, ""); s != http.StatusAccepted {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	p, _ := base.GetProfile(context.Background(), userA)
+	if s, _ := call(t, w.h, "DELETE /profile/pending-reset", "", nil, map[string]string{"sub": userA}); s != http.StatusOK || p.PendingReset == nil {
+		t.Fatalf("cancel: %d", s)
+	}
+	if s, _ := startOver(t, w.h, code, ""); s != http.StatusBadRequest {
+		t.Fatalf("the same code again: %d", s)
+	}
+	if len(w.timers.set) != 0 {
+		t.Fatalf("scheduled again: %v", w.timers.set)
 	}
 }
