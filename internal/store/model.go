@@ -72,7 +72,15 @@ type Lockout struct {
 	// WrongUnlockIDs are the attempt ids already counted since the last reset, so a report
 	// sent again (its answer was lost) is not counted twice. At most MaxWrongUnlocks long.
 	WrongUnlockIDs []string `dynamodbav:"wrongUnlockIds,omitempty"`
+	// LastReset is the id of the last reset applied (ResetWrongUnlock). A portal names the last
+	// reset it knows with each failure, so a failure sent before a newer reset is not counted
+	// against the allowance that reset started.
+	LastReset string `dynamodbav:"lastReset,omitempty"`
 }
+
+// ErrStaleReset: a wrong-unlock report names a reset other than the last one applied, so it
+// was not counted (AddWrongUnlock).
+var ErrStaleReset = errors.New("stale reset")
 
 // Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
 type Item struct {
@@ -162,8 +170,10 @@ type Store interface {
 
 	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile for a new attempt id
 	// and returns the new count (TLP-018). An id already counted since the last reset changes
-	// nothing and returns the current count. ErrNotFound if the vault is not set up.
-	AddWrongUnlock(ctx context.Context, userID, attempt string) (int, error)
+	// nothing and returns the current count. ErrNotFound if the vault is not set up. With since
+	// (the last reset the portal knows, "" for none), ErrStaleReset and nothing counted when
+	// that is not lockout.lastReset: the failure came before a reset the server has applied.
+	AddWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error)
 	// ResetWrongUnlock sets lockout.wrongUnlock to 0 for a right master password, named by its
 	// reset id. A reset id already applied changes nothing, so a reset sent again because its
 	// answer was lost cannot clear failures counted after it. The id is kept until

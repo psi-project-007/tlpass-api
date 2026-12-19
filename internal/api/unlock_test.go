@@ -190,11 +190,11 @@ func TestOverlappingFifthWrongUnlockSendsOneNotice(t *testing.T) {
 		t.Fatalf("first: %d %s", res.StatusCode, res.Body)
 	}
 	// ... and the second, counted as the 6th before the first reset, finds it ended.
-	if _, err := h.Store.AddWrongUnlock(ctx, userA, newAttempt()); err != nil {
+	if _, err := h.Store.AddWrongUnlock(ctx, userA, newAttempt(), nil); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < MaxWrongUnlocks-2; i++ {
-		_, _ = h.Store.AddWrongUnlock(ctx, userA, newAttempt())
+		_, _ = h.Store.AddWrongUnlock(ctx, userA, newAttempt(), nil)
 	}
 	req.Body = attemptBody(newAttempt())
 	if res := h.unlockFailed(ctx, req, userA); res.StatusCode != http.StatusOK || !strings.Contains(res.Body, `"ended":true`) {
@@ -260,5 +260,35 @@ func TestResentResetIsAppliedOnce(t *testing.T) {
 	}
 	if _, res := wrongUnlock(t, h); res["ended"] != true {
 		t.Fatalf("5th wrong password after a resent reset: %v", res)
+	}
+}
+
+// A wrong password reported with an older reset than the last one applied (it was on its way
+// while another tab's right password reset the count) is not counted: 200 stale with the
+// last reset, and 5 wrong passwords after that reset still end the session. Fake data.
+func TestWrongUnlockOvertakenByAResetIsNotCounted(t *testing.T) {
+	h, _ := newUnlockHandler(t)
+	since := func(id, reset string) string { return `{"attempt":"` + id + `","since":"` + reset + `"}` }
+	old, reset := newAttempt(), newAttempt()
+	if status, _ := call(t, h, "POST /unlock/succeeded", resetBody(old), nil, unlockClaims); status != http.StatusNoContent {
+		t.Fatalf("first reset: %d", status)
+	}
+	if status, _ := call(t, h, "POST /unlock/succeeded", resetBody(reset), nil, unlockClaims); status != http.StatusNoContent {
+		t.Fatalf("reset: %d", status)
+	}
+	status, res := call(t, h, "POST /unlock/failed", since(newAttempt(), old), nil, unlockClaims)
+	if status != http.StatusOK || res["stale"] != true || res["reset"] != reset || res["attemptsLeft"] != float64(MaxWrongUnlocks) {
+		t.Fatalf("overtaken report: %d %v", status, res)
+	}
+	if status, _ := call(t, h, "POST /unlock/failed", `{"attempt":"`+newAttempt()+`","since":"bad id"}`, nil, unlockClaims); status != http.StatusBadRequest {
+		t.Fatalf("bad since: %d", status)
+	}
+	for i := 1; i < MaxWrongUnlocks; i++ {
+		if _, res := call(t, h, "POST /unlock/failed", since(newAttempt(), reset), nil, unlockClaims); res["attemptsLeft"] != float64(MaxWrongUnlocks-i) {
+			t.Fatalf("failure %d: %v", i, res)
+		}
+	}
+	if _, res := call(t, h, "POST /unlock/failed", since(newAttempt(), reset), nil, unlockClaims); res["ended"] != true {
+		t.Fatalf("5th: %v", res)
 	}
 }
