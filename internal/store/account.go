@@ -18,6 +18,42 @@ type AccountStore interface {
 	// an interrupted run. Sessions go last (DeleteSession), so the sign-in that asked for the
 	// deletion can retry until the whole job is done.
 	DeleteAccountData(ctx context.Context, userID, emailHash string) error
+	// CloseAccount puts the deletion fence (see fence.go) on its own, so the deletion can fence
+	// reset timers and sign-ins before it reads the profile. DeleteAccountData puts it too.
+	CloseAccount(ctx context.Context, userID string) error
+	// AccountClosing: a deletion of this account has started (its fence is live). A deletion
+	// that started was authorized, so its retry need not sign in again.
+	AccountClosing(ctx context.Context, userID string) (bool, error)
+}
+
+// accountFence is how long a deletion's fence lasts: the account is gone for good.
+const accountFence = 24 * time.Hour
+
+func (d *Dynamo) CloseAccount(ctx context.Context, userID string) error {
+	return d.putFence(ctx, userID, time.Now().Add(accountFence), true)
+}
+
+func (d *Dynamo) AccountClosing(ctx context.Context, userID string) (bool, error) {
+	res, err := d.DB.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.Table, Key: fenceKey(userID), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return false, err
+	}
+	s, ok := res.Item["signIns"].(*types.AttributeValueMemberBOOL)
+	u, _ := res.Item["until"].(*types.AttributeValueMemberS)
+	if !ok || !s.Value || u == nil {
+		return false, nil
+	}
+	until, err := time.Parse(time.RFC3339, u.Value)
+	return err == nil && time.Now().Before(until), nil
+}
+
+func (m *Memory) CloseAccount(_ context.Context, userID string) error {
+	m.putFence(userID, time.Now().Add(accountFence), true)
+	return nil
+}
+
+func (m *Memory) AccountClosing(_ context.Context, userID string) (bool, error) {
+	return m.signInsFenced(userID, time.Now()), nil
 }
 
 // batchSize is the most deletes one BatchWriteItem takes.
@@ -26,7 +62,7 @@ const batchSize = 25
 func (d *Dynamo) DeleteAccountData(ctx context.Context, userID, emailHash string) error {
 	// No entry may be created once the keys are listed (see fence.go); the account is gone
 	// for good, so the fence stays a day.
-	if err := d.putFence(ctx, userID, time.Now().Add(24*time.Hour), true); err != nil {
+	if err := d.CloseAccount(ctx, userID); err != nil {
 		return err
 	}
 	in := &dynamodb.QueryInput{
@@ -102,7 +138,7 @@ func (d *Dynamo) deleteBatch(ctx context.Context, keys []map[string]types.Attrib
 func (m *Memory) DeleteAccountData(_ context.Context, userID, emailHash string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.putFence(userID, time.Now().Add(24*time.Hour), true)
+	m.putFence(userID, time.Now().Add(accountFence), true)
 	delete(m.signups, userID)
 	delete(m.profiles, userID)
 	delete(m.verify, userID)

@@ -115,6 +115,52 @@ func TestDeleteAccountFencesNewEntries(t *testing.T) {
 	}
 }
 
+// TPASS-158 review: once the deletion's fence is up, no reset is stored (so no timer is left
+// for a deleted account) and no permanent-delete record lands; AccountClosing reports the
+// started deletion so its retry can finish. Fake data.
+func TestCloseAccountFencesResetsAndPermanentDeletes(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateSignup(ctx, "dc1", "dce1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateProfile(ctx, "dc1", "dce1", p); err != nil {
+				t.Fatal(err)
+			}
+			trashed := Item{ID: "t1", Data: "d", Priority: "low", LastChangedAt: "t", Version: 1, UpdatedAt: "t", DeletedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateItem(ctx, "dc1", trashed); err != nil {
+				t.Fatal(err)
+			}
+			if closing, err := s.AccountClosing(ctx, "dc1"); err != nil || closing {
+				t.Fatalf("closing before the deletion: %v %v", closing, err)
+			}
+			if err := s.CloseAccount(ctx, "dc1"); err != nil {
+				t.Fatal(err)
+			}
+			if closing, err := s.AccountClosing(ctx, "dc1"); err != nil || !closing {
+				t.Fatalf("not closing after the fence: %v %v", closing, err)
+			}
+			r := PendingReset{Type: "mfa", ScheduleName: "mfa-dc1-1", StartedAt: "t", CompletesAt: "t", CancelTokenHash: "h"}
+			if err := s.StartPendingReset(ctx, "dc1", r); !errors.Is(err, ErrClosed) {
+				t.Errorf("reset stored after the fence: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "dc1"); got.PendingReset != nil {
+				t.Error("pending reset on a closing account")
+			}
+			if err := s.DeleteItem(ctx, "dc1", "t1", "2026-12-19T11:00:00.000000Z"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("permanent delete after the fence: %v", err)
+			}
+			// Another account is not fenced.
+			if closing, _ := s.AccountClosing(ctx, "dc2"); closing {
+				t.Error("other account closing")
+			}
+		})
+	}
+}
+
 // hasDevice reads the device record directly from the store.
 func hasDevice(t *testing.T, s Store, userID, hash string) bool {
 	t.Helper()
