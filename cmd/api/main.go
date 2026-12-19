@@ -38,6 +38,8 @@ func main() {
 	// USER_POOL_ID turns on the master password change (TLP-007).
 	if pool := os.Getenv("USER_POOL_ID"); pool != "" {
 		h.Passwords = &cognito.Passwords{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool}
+		// Account deletion (TLP-011) deletes the Cognito user too.
+		h.Users = &cognito.Users{Client: cognitoidentityprovider.NewFromConfig(cfg), PoolID: pool}
 	}
 	// SERVER_CLIENT_ID (the server-side app client) and RESET_SCHEDULE_GROUP turn on the lost
 	// MFA device paths (TLP-008). RESET_WAIT shortens the 72-hour wait on dev only.

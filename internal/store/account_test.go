@@ -1,0 +1,71 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+)
+
+// TPASS-158: deleting an account removes every record but the sessions (deleted last by the
+// caller), and the email's prelogin record; the same email can then sign up again. Fake data.
+func TestDeleteAccountContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateSignup(ctx, "da1", "dae1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateProfile(ctx, "da1", "dae1", p); err != nil {
+				t.Fatal(err)
+			}
+			// More than one batch of 25.
+			for i := 0; i < 30; i++ {
+				it := Item{ID: fmt.Sprintf("i%02d", i), Data: "d", Priority: "low", LastChangedAt: "2026-12-19T10:00:00Z", Version: 1, UpdatedAt: "t"}
+				if err := s.CreateItem(ctx, "da1", it); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.AddDevice(ctx, "da1", "dh1", "2026-12-19T10:00:00Z"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateSession(ctx, "da1", Session{ID: "sess1", CreatedAt: "2026-12-19T10:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			// Another account stays as it is.
+			if err := s.CreateSignup(ctx, "da2", "dae2", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+
+			for run := 0; run < 2; run++ { // a second run finishes nothing more and does not fail
+				if err := s.DeleteAccountData(ctx, "da1", "dae1"); err != nil {
+					t.Fatalf("run %d: %v", run, err)
+				}
+			}
+			if _, err := s.GetProfile(ctx, "da1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("profile: %v", err)
+			}
+			if _, err := s.GetPrelogin(ctx, "dae1"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("prelogin: %v", err)
+			}
+			if items, err := s.ListItems(ctx, "da1"); err != nil || len(items) != 0 {
+				t.Errorf("items %d %v", len(items), err)
+			}
+			if fresh, _ := s.AddDevice(ctx, "da1", "dh1", "2026-12-19T11:00:00Z"); !fresh {
+				t.Error("device record left")
+			}
+			if all, err := s.ListSessions(ctx, "da1"); err != nil || len(all) != 1 {
+				t.Errorf("sessions are deleted last by the caller: %d %v", len(all), err)
+			}
+			if err := s.CreateSignup(ctx, "da2", "dae2", "2026-12-19T10:00:00Z", Verification{}); !errors.Is(err, ErrExists) {
+				t.Errorf("other account touched: %v", err)
+			}
+			// The same email signs up again as a new account (story AC5).
+			if err := s.CreateSignup(ctx, "da3", "dae1", "2026-12-19T12:00:00Z", Verification{}); err != nil {
+				t.Errorf("sign up again: %v", err)
+			}
+		})
+	}
+}
