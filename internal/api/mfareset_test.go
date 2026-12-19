@@ -31,6 +31,8 @@ const (
 type fakeMFA struct {
 	disabled    int
 	failDisable bool
+	// failEmail makes the address lookup fail.
+	failEmail bool
 }
 
 func (f *fakeMFA) CheckPassword(_ context.Context, user, hash string) (bool, error) {
@@ -45,7 +47,12 @@ func (f *fakeMFA) DisableMFA(context.Context, string) error {
 	return nil
 }
 
-func (f *fakeMFA) Email(context.Context, string) (string, error) { return mfaEmail, nil }
+func (f *fakeMFA) Email(context.Context, string) (string, error) {
+	if f.failEmail {
+		return "", errors.New("cognito unavailable")
+	}
+	return mfaEmail, nil
+}
 
 // fakeTimers keeps the timers that are set.
 type fakeTimers struct {

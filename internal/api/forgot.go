@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/cognito"
+	"github.com/psi-project-007/tlpass-api/internal/reset"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
@@ -198,6 +199,9 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	if err := h.Store.ResetRecoveryFailures(ctx, user); err != nil {
 		return internal(err)
 	}
+	// After the wait of a recovery without the authenticator (TLP-039), the email code and
+	// the recovery key are enough: the token counts as MFA-proven and the slot comes now.
+	waited := p.PendingReset.ReadyRecovery(now)
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		return internal(err)
@@ -205,13 +209,19 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	token := base64.RawURLEncoding.EncodeToString(secret)
 	next := store.Recovery{
 		EmailHash: r.EmailHash, SentAt: r.SentAt, TokenHash: verify.Hash(token),
-		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now),
+		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now), MFAProven: waited,
 	}
 	if err := h.Store.PutRecovery(ctx, user, r.Version, next); errors.Is(err, store.ErrConflict) {
 		// Another request used or replaced this code first.
 		return invalid
 	} else if err != nil {
 		return internal(err)
+	}
+	if waited {
+		return jsonResponse(http.StatusOK, map[string]any{
+			"recoveryToken": user + "." + token, "waited": true,
+			"kdf": p.KDF, "slots": map[string]string{"recovery": p.Slots.Recovery},
+		})
 	}
 	return jsonResponse(http.StatusOK, map[string]string{"recoveryToken": user + "." + token})
 }
@@ -396,6 +406,12 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	if err := h.Passwords.SetPassword(ctx, user, body.AuthHash); err != nil {
 		return fail(internal(err))
 	}
+	// A recovery reset without the authenticator is finished now (TLP-039). A ready one lets
+	// /recovery/verify skip MFA, so its removal is a required step: a failure answers 500 and
+	// the same request runs again.
+	if res := h.endRecoveryReset(ctx, user); res != nil {
+		return fail(*res)
+	}
 	if err := h.finishRecovery(ctx, user); err != nil {
 		return fail(internal(err))
 	}
@@ -494,6 +510,35 @@ func (h *Handler) finishRecovery(ctx context.Context, user string) error {
 		if err := h.notifyLink(ctx, email, recoveryDoneSubject, text, link); err != nil {
 			slog.ErrorContext(ctx, "recovery email not sent", "error", err)
 		}
+	}
+	return nil
+}
+
+// endRecoveryReset removes a recovery reset (TLP-039) once the recovery is complete: a ready
+// one is cleared, a waiting one is cancelled with its timer.
+func (h *Handler) endRecoveryReset(ctx context.Context, user string) *response {
+	p, err := h.Store.GetProfile(ctx, user)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		res := internal(err)
+		return &res
+	}
+	r := p.PendingReset
+	if r == nil || r.Type != reset.TypeRecovery {
+		return nil
+	}
+	// A firing reset is removed too: its ready step then finds it gone (the completion has
+	// already replaced what that reset was waiting to let in).
+	if r.Ready || r.Firing || h.Resets == nil {
+		err = h.Store.ClearPendingReset(ctx, user, r.ScheduleName)
+	} else {
+		err = h.Resets.Cancel(ctx, user, *r)
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		res := internal(fmt.Errorf("recovery reset not ended: %w", err))
+		return &res
 	}
 	return nil
 }

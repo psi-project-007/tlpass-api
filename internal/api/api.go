@@ -77,6 +77,9 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	"POST /recovery/verify":   (*Handler).recoveryVerify,
 	"POST /recovery/mfa":      (*Handler).recoveryMFA,
 	"POST /recovery/complete": (*Handler).recoveryComplete,
+
+	// TLP-039 the authenticator is lost too: a timed recovery.
+	"POST /recovery/request-wait": (*Handler).recoveryRequestWait,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response

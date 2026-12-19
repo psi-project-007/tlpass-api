@@ -237,6 +237,10 @@ func (h *Handler) cancelReset(ctx context.Context, user string, r store.PendingR
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, gone)
 	}
+	if errors.Is(err, store.ErrFiring) {
+		// The wait is over and the timer is turning MFA off now (TLP-039).
+		return errorResponse(http.StatusConflict, "reset_completing")
+	}
 	if err != nil {
 		return internal(err)
 	}
@@ -268,6 +272,10 @@ func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 			return err
 		}
 		return nil
+	case reset.TypeRecovery:
+		// The reset is still on the profile (firing), so the Lambda's retry of the same event
+		// claims it again and runs the steps once more.
+		return h.readyRecovery(ctx, f.UserID, r)
 	default:
 		slog.ErrorContext(ctx, "unknown reset type", "type", f.Type)
 		return nil
