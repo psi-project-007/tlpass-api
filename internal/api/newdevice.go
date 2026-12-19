@@ -36,6 +36,9 @@ func (h *Handler) noticeNewDevice(ctx context.Context, req request, user string,
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(body.DeviceID)))
 	fresh, err := h.Store.AddDevice(ctx, user, hex.EncodeToString(sum[:]), h.now())
+	if errors.Is(err, store.ErrClosed) {
+		return // the account is being deleted
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "device not recorded", "error", err)
 		return

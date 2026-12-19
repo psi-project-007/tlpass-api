@@ -2,10 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
@@ -20,7 +21,8 @@ type DeviceStore interface {
 const devicePrefix = "DEVICE#"
 
 func (d *Dynamo) AddDevice(ctx context.Context, userID, deviceHash, at string) (bool, error) {
-	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+	// No device record lands after an account deletion listed the keys (see fence.go).
+	err := d.fencedWrite(ctx, d.signInFenceCheck(userID, time.Now()), &types.Put{
 		TableName: &d.Table,
 		Item: map[string]types.AttributeValue{
 			"PK":          &types.AttributeValueMemberS{Value: userPK(userID)},
@@ -29,7 +31,7 @@ func (d *Dynamo) AddDevice(ctx context.Context, userID, deviceHash, at string) (
 		},
 		ConditionExpression: aws.String("attribute_not_exists(SK)"),
 	})
-	if isConditionFailed(err) {
+	if errors.Is(err, ErrExists) {
 		return false, nil
 	}
 	return err == nil, err
@@ -39,6 +41,9 @@ func (d *Dynamo) AddDevice(ctx context.Context, userID, deviceHash, at string) (
 var memDevices sync.Map // *Memory -> *sync.Map of userID + "/" + hash
 
 func (m *Memory) AddDevice(_ context.Context, userID, deviceHash, _ string) (bool, error) {
+	if m.signInsFenced(userID, time.Now()) {
+		return false, ErrClosed
+	}
 	all, _ := memDevices.LoadOrStore(m, &sync.Map{})
 	_, known := all.(*sync.Map).LoadOrStore(userID+"/"+deviceHash, true)
 	return !known, nil
