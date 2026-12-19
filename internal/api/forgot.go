@@ -107,7 +107,7 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 	next := store.Recovery{
 		EmailHash: emailHash, CodeHash: verify.Hash(code), SentAt: now.Format(time.RFC3339),
 		CodeExpiresAt: now.Add(recoveryCodeTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now),
-		StartOverReadyUntil: prev.StartOverReadyUntil,
+		StartOverReadyUntil: prev.StartOverReadyUntil, EmptyingUntil: prev.EmptyingUntil,
 	}
 	if prev.StartOverReadyUntil != "" {
 		// Keep the record until the ready start-over runs out.

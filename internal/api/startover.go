@@ -64,6 +64,10 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		return *res
 	}
 	now := h.Now().UTC()
+	if startOverReady(r, now) && leaseLive(r.EmptyingUntil, now) {
+		// The timer (or an MFA-proven request) is emptying the account right now.
+		return errorResponse(http.StatusConflict, "start_over_in_progress")
+	}
 	if startOverReady(r, now) {
 		// The reset was allowed (MFA proven or the wait over). The token replaces this attempt
 		// first, at the version read: of two requests with the same code only one goes on, and
@@ -139,6 +143,7 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		return internal(err)
 	}
 	if res := h.finishStartOver(ctx, user); res != nil {
+		h.releaseEmptying(ctx, user)
 		return *res
 	}
 	h.tell(ctx, email, startOverSubject, startOverDeletedNotice+"Log in with your new master password to set the account up again. "+startOverNotMeNotice)
@@ -241,8 +246,11 @@ func (h *Handler) useUpCode(ctx context.Context, user string, r store.Recovery) 
 
 // markStartOverReady stores in the RECOVERY record that the email code alone may finish a
 // start-over for startOverReadyFor (TLP-042). It is written before the account is emptied, so
-// every later failure can be finished from a new email code. fresh drops the rest of the
-// record (a running recovery attempt or token). It returns the record as stored.
+// every later failure can be finished from a new email code. The same write takes the
+// emptying lease (EmptyingUntil): until the caller has emptied the account and released it
+// (or the lease runs out), an email code is refused rather than set up a fresh vault the
+// emptying would delete. fresh drops the rest of the record (a running recovery attempt or
+// token). It returns the record as stored.
 func (h *Handler) markStartOverReady(ctx context.Context, user string, fresh bool) (store.Recovery, error) {
 	until := h.Now().UTC().Add(startOverReadyFor)
 	for try := 0; ; try++ {
@@ -255,6 +263,7 @@ func (h *Handler) markStartOverReady(ctx context.Context, user string, fresh boo
 			next = store.Recovery{EmailHash: r.EmailHash, SentAt: r.SentAt}
 		}
 		next.StartOverReadyUntil = until.Format(time.RFC3339)
+		next.EmptyingUntil = h.Now().UTC().Add(emptyingLease).Format(time.RFC3339)
 		next.TTL = max(next.TTL, until.Unix())
 		err = h.Store.PutRecovery(ctx, user, r.Version, next)
 		if err == nil {
@@ -262,6 +271,29 @@ func (h *Handler) markStartOverReady(ctx context.Context, user string, fresh boo
 		}
 		if !errors.Is(err, store.ErrConflict) || try == 2 {
 			return store.Recovery{}, err
+		}
+	}
+}
+
+// emptyingLease bounds the emptying lease, like mfaClaimLease: longer than the API Lambda's
+// limit, so it outlives the run that holds it.
+const emptyingLease = mfaClaimLease
+
+// releaseEmptying gives the emptying lease back once the account is emptied, so an email code
+// finishes the start-over at once. A failure only means the code waits for the lease to end.
+func (h *Handler) releaseEmptying(ctx context.Context, user string) {
+	for try := 0; try < 3; try++ {
+		r, err := h.Store.GetRecovery(ctx, user)
+		if err != nil || r.EmptyingUntil == "" {
+			return
+		}
+		next := r
+		next.EmptyingUntil = ""
+		if err = h.Store.PutRecovery(ctx, user, r.Version, next); err == nil || !errors.Is(err, store.ErrConflict) {
+			if err != nil {
+				slog.ErrorContext(ctx, "emptying lease not given back", "error", err)
+			}
+			return
 		}
 	}
 }
@@ -327,7 +359,10 @@ func (h *Handler) readyStartOver(ctx context.Context, user string) error {
 	if _, err := h.markStartOverReady(ctx, user, true); err != nil {
 		return err
 	}
-	if err := h.runStartOver(ctx, user); err != nil {
+	// Done or failed, this run no longer empties anything: an email code may go on.
+	err := h.runStartOver(ctx, user)
+	h.releaseEmptying(ctx, user)
+	if err != nil {
 		return err
 	}
 	email, err := h.MFA.Email(ctx, user)
@@ -341,8 +376,8 @@ func (h *Handler) readyStartOver(ctx context.Context, user string) error {
 	return nil
 }
 
-// completeStartOver sets the new master password's Auth Hash on the emptied account (TLP-042)
-// and uses up the token. The new vault comes from the usual first login (POST /profile).
+// completeStartOver sets the new master password's Auth Hash on the emptied account (TLP-042),
+// ends every session and uses up the token. The new vault comes from the usual first login (POST /profile).
 func (h *Handler) completeStartOver(ctx context.Context, token, user string, r store.Recovery, authHash string) response {
 	if p, err := h.Store.GetProfile(ctx, user); err == nil && p.Slots.Master != "" {
 		// A vault was set up again since: the token no longer applies.
@@ -357,6 +392,19 @@ func (h *Handler) completeStartOver(ctx context.Context, token, user string, r s
 	if err := h.Passwords.SetPassword(ctx, user, authHash); err != nil {
 		h.releaseCompletion(ctx, user, r)
 		return internal(err)
+	}
+	// The old password still worked until the line above, so a sign-in made with it during
+	// the ready window ends here, before the token is used up: a failure keeps the token for
+	// the same request to try again.
+	var err error
+	for try := 0; try < 3; try++ {
+		if err = h.deleteOtherSessions(ctx, user, ""); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		h.releaseCompletion(ctx, user, r)
+		return internal(fmt.Errorf("sessions not ended for a start-over: %w", err))
 	}
 	// This request holds the completion lease, so the record is still at the version it wrote.
 	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil {

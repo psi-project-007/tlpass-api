@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/reset"
+	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
@@ -487,4 +488,81 @@ func TestStartOverWaitsForARunningPasswordChange(t *testing.T) {
 		t.Fatalf("after the change went stale: %d %v", s, res)
 	}
 	emptied(t, h)
+}
+
+// Codex (api #27): a timer that has published the ready marker and is still emptying the
+// account does not run beside an email-code request: that request waits (409
+// start_over_in_progress) instead of finishing, so no fresh vault exists for the timer to
+// delete, and once the timer is done the email code finishes the start-over. Fake data.
+func TestStartOverTimerAndEmailCodeTakeTurns(t *testing.T) {
+	w := waitHandler(t)
+	ctx := context.Background()
+	addItems(t, w.h, 2)
+	if s, res := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	*w.now = w.now.Add(2 * time.Minute) // the wait is over
+	var inner int
+	var innerRes map[string]any
+	w.h.MFA = &hookMFA{fakeMFA: w.mfa, during: func() {
+		// The timer has published the ready marker; the owner asks for a code now.
+		inner, innerRes = startOver(t, w.h, startRecovery(t, w.h), "")
+		if inner != http.StatusOK {
+			return
+		}
+		if s, res := completeStartOver(t, w.h, innerRes["recoveryToken"].(string)); s != http.StatusNoContent {
+			t.Errorf("complete: %d %v", s, res)
+		}
+		if s, res := call(t, w.h, "POST /profile", profileJSON, nil, map[string]string{"sub": userA, "email": mfaEmail}); s != http.StatusOK {
+			t.Errorf("fresh vault: %d %v", s, res)
+		}
+	}}
+	for name := range w.timers.set {
+		if err := w.h.CompleteReset(ctx, reset.Fired{UserID: userA, Type: reset.TypeStartOver, ScheduleName: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inner != http.StatusConflict || innerRes["error"] != "start_over_in_progress" {
+		if _, err := w.h.Store.GetProfile(ctx, userA); err != nil {
+			t.Fatalf("the timer emptied the fresh vault (email code: %d %v)", inner, innerRes)
+		}
+		t.Fatalf("email code beside the timer: %d %v", inner, innerRes)
+	}
+	emptied(t, w.h)
+	*w.now = w.now.Add(time.Minute + time.Second)
+	s, res := startOver(t, w.h, startRecovery(t, w.h), "")
+	if s != http.StatusOK {
+		t.Fatalf("finish after the timer: %d %v", s, res)
+	}
+	if s, res := completeStartOver(t, w.h, res["recoveryToken"].(string)); s != http.StatusNoContent {
+		t.Fatalf("complete: %d %v", s, res)
+	}
+}
+
+// Codex (api #27): a sign-in made with the old password during the ready window (the
+// start-over fence allows sessions) ends when the start-over completes; if it cannot be
+// ended the token stays for the same request to try again. Fake data.
+func TestStartOverCompletionEndsSessionsMadeMeanwhile(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	ctx := context.Background()
+	s, res := startOver(t, h, startRecovery(t, h), rightTOTP)
+	if s != http.StatusOK {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	token := res["recoveryToken"].(string)
+	if err := h.Store.CreateSession(ctx, userA, session.New("old-password-jti", "test", "", h.Now())); err != nil {
+		t.Fatal(err)
+	}
+	base := h.Store
+	h.Store = &failSessionStore{Store: base, fail: "old-password-jti"}
+	if s, _ := completeStartOver(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("session stuck: %d", s)
+	}
+	h.Store = base
+	if s, res := completeStartOver(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if n := sessionCount(t, h); n != 0 {
+		t.Fatalf("sessions left: %d", n)
+	}
 }
