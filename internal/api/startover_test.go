@@ -183,3 +183,118 @@ func TestStartOverAfterWait(t *testing.T) {
 		}
 	}
 }
+
+// later moves the clock past the token's lifetime and the one-code-a-minute limit.
+func later(h *Handler, d time.Duration) {
+	now := h.Now().Add(d)
+	h.Now = func() time.Time { return now }
+	if h.Resets != nil {
+		h.Resets.Now = h.Now
+	}
+}
+
+// A start-over proven with the authenticator stays finishable when its response is lost or
+// its token runs out: a new email code alone gives a new token for 7 days.
+func TestStartOverResumesAfterALostToken(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	addItems(t, h, 2)
+	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	emptied(t, h)
+	later(h, recoveryTokenTTL+time.Minute)
+	s, res := startOver(t, h, startRecovery(t, h), "")
+	if s != http.StatusOK || res["recoveryToken"] == nil {
+		t.Fatalf("resume: %d %v", s, res)
+	}
+	if s, res := completeStartOver(t, h, res["recoveryToken"].(string)); s != http.StatusNoContent || len(cognito.set) != 1 {
+		t.Fatalf("complete: %d %v", s, res)
+	}
+}
+
+// A start-over proven with the authenticator that fails part way is finished by a new email
+// code: the rest of the account is emptied then, and the token works.
+func TestStartOverFinishesAfterAFailedStep(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	mfa := h.MFA.(*fakeMFA)
+	addItems(t, h, 2)
+	mfa.failDisable = true
+	if s, _ := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusInternalServerError {
+		t.Fatalf("failed run: %d", s)
+	}
+	mfa.failDisable = false
+	later(h, recoveryResendGap+time.Second)
+	s, res := startOver(t, h, startRecovery(t, h), "")
+	if s != http.StatusOK || res["recoveryToken"] == nil {
+		t.Fatalf("finish: %d %v", s, res)
+	}
+	emptied(t, h)
+	if mfa.disabled != 1 || sessionCount(t, h) != 0 {
+		t.Fatalf("disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
+	}
+	if s, res := completeStartOver(t, h, res["recoveryToken"].(string)); s != http.StatusNoContent {
+		t.Fatalf("complete: %d %v", s, res)
+	}
+}
+
+// A timed start-over whose run fails after the timer fired keeps its reset for the retry, and
+// an email code finishes it too; a later redelivery of the timer then does nothing.
+func TestTimedStartOverStaysFinishable(t *testing.T) {
+	w := waitHandler(t)
+	addItems(t, w.h, 2)
+	if s, res := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	var name string
+	for n := range w.timers.set {
+		name = n
+	}
+	fired := reset.Fired{UserID: userA, Type: reset.TypeStartOver, ScheduleName: name}
+	*w.now = w.now.Add(2 * time.Minute)
+	w.mfa.failDisable = true
+	if err := w.h.CompleteReset(context.Background(), fired); err == nil {
+		t.Fatal("expected the failure")
+	}
+	if p, err := w.h.Store.GetProfile(context.Background(), userA); err != nil || p.PendingReset == nil {
+		t.Fatalf("reset not kept for the retry: %+v %v", p.PendingReset, err)
+	}
+	w.mfa.failDisable = false
+	s, res := startOver(t, w.h, startRecovery(t, w.h), "")
+	if s != http.StatusOK || res["recoveryToken"] == nil {
+		t.Fatalf("finish by email code: %d %v", s, res)
+	}
+	emptied(t, w.h)
+	if len(w.timers.set) != 0 {
+		t.Fatalf("timer left %v", w.timers.set)
+	}
+	if err := w.h.CompleteReset(context.Background(), fired); err != nil || w.mfa.disabled != 1 {
+		t.Fatalf("redelivery: %v, disabled %d", err, w.mfa.disabled)
+	}
+	if s, res := completeStartOver(t, w.h, res["recoveryToken"].(string)); s != http.StatusNoContent {
+		t.Fatalf("complete: %d %v", s, res)
+	}
+}
+
+// staleProfiles hides the pending reset, as a profile read before a parallel request
+// started one would.
+type staleProfiles struct{ store.Store }
+
+func (s staleProfiles) GetProfile(ctx context.Context, user string) (store.Profile, error) {
+	p, err := s.Store.GetProfile(ctx, user)
+	p.PendingReset = nil
+	return p, err
+}
+
+// Two start-overs racing with the same email code: the one that loses gets 409, not a crash.
+func TestStartOverRaceIsAConflict(t *testing.T) {
+	w := waitHandler(t)
+	if s, _ := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+		t.Fatalf("first: %d", s)
+	}
+	*w.now = w.now.Add(time.Minute + time.Second)
+	code := startRecovery(t, w.h)
+	w.h.Store = staleProfiles{w.h.Store}
+	if s, res := startOver(t, w.h, code, ""); s != http.StatusConflict || res["error"] != "reset_pending" {
+		t.Fatalf("second: %d %v", s, res)
+	}
+}

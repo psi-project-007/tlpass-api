@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -20,7 +21,17 @@ type StartOverStore interface {
 	StartOver(ctx context.Context, userID string) error
 }
 
+// startOverFence is how long a start-over keeps new entries out (see fence.go). The sessions
+// ended before it starts, so only a request already past its session check can still write,
+// and the API Lambda stops every request after 10 seconds. The fence is short because the
+// same account sets up a fresh vault afterwards.
+const startOverFence = 15 * time.Second
+
 func (d *Dynamo) StartOver(ctx context.Context, userID string) error {
+	// No entry may be created once the keys are listed.
+	if err := d.putFence(ctx, userID, time.Now().Add(startOverFence)); err != nil {
+		return err
+	}
 	var keys []map[string]types.AttributeValue
 	for _, prefix := range []string{itemPrefix, gonePrefix} {
 		in := &dynamodb.QueryInput{
@@ -69,6 +80,7 @@ func (m *Memory) StartOver(_ context.Context, userID string) error {
 	if _, ok := m.verify[userID]; !ok && !set {
 		return ErrNotFound
 	}
+	m.putFence(userID, time.Now().Add(startOverFence))
 	delete(m.items, userID)
 	delete(m.gone, userID)
 	for k := range m.resets {

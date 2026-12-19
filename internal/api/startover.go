@@ -65,9 +65,14 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	}
 	now := h.Now().UTC()
 	if startOverReady(r, now) {
+		// The reset was allowed (MFA proven or the wait over); finish emptying the account if
+		// that was cut short, then give the token.
+		if res := h.finishStartOver(ctx, user); res != nil {
+			return *res
+		}
 		return h.startOverToken(ctx, user, r)
 	}
-	p, err := h.Store.GetProfile(ctx, user)
+	_, err := h.Store.GetProfile(ctx, user)
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusBadRequest, "invalid_code")
 	}
@@ -78,7 +83,11 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	if body.MFACode == "" {
 		pending, token, err := h.Resets.Start(ctx, user, reset.TypeStartOver)
 		if errors.Is(err, reset.ErrPending) {
-			return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": p.PendingReset.CompletesAt})
+			// Another request may have started it since the profile was read.
+			if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {
+				return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": p.PendingReset.CompletesAt})
+			}
+			return errorResponse(http.StatusConflict, "reset_pending")
 		}
 		if err != nil {
 			return internal(err)
@@ -115,13 +124,14 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		}
 		return errorResponse(http.StatusBadRequest, "invalid_mfa_code")
 	}
-	if p.PendingReset != nil {
-		if err := h.Resets.Cancel(ctx, user, *p.PendingReset); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return internal(err)
-		}
-	}
-	if err := h.runStartOver(ctx, user); err != nil {
+	// The ready marker goes first: if the response is lost, the token runs out or a step below
+	// fails, a new email code finishes the start-over for 7 days.
+	r, err = h.markStartOverReady(ctx, user, false)
+	if err != nil {
 		return internal(err)
+	}
+	if res := h.finishStartOver(ctx, user); res != nil {
+		return *res
 	}
 	h.tell(ctx, email, startOverSubject, startOverDeletedNotice+"Log in with your new master password to set the account up again. "+startOverNotMeNotice)
 	return h.startOverToken(ctx, user, r)
@@ -148,6 +158,60 @@ func (h *Handler) startOverToken(ctx context.Context, user string, r store.Recov
 	return jsonResponse(http.StatusOK, map[string]string{"reset": "done", "recoveryToken": user + "." + token})
 }
 
+// markStartOverReady stores in the RECOVERY record that the email code alone may finish a
+// start-over for startOverReadyFor (TLP-042). It is written before the account is emptied, so
+// every later failure can be finished from a new email code. fresh drops the rest of the
+// record (a running recovery attempt or token). It returns the record as stored.
+func (h *Handler) markStartOverReady(ctx context.Context, user string, fresh bool) (store.Recovery, error) {
+	until := h.Now().UTC().Add(startOverReadyFor)
+	for try := 0; ; try++ {
+		r, err := h.Store.GetRecovery(ctx, user)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return store.Recovery{}, err
+		}
+		next := r
+		if fresh {
+			next = store.Recovery{EmailHash: r.EmailHash, SentAt: r.SentAt}
+		}
+		next.StartOverReadyUntil = until.Format(time.RFC3339)
+		next.TTL = max(next.TTL, until.Unix())
+		err = h.Store.PutRecovery(ctx, user, r.Version, next)
+		if err == nil {
+			return h.Store.GetRecovery(ctx, user)
+		}
+		if !errors.Is(err, store.ErrConflict) || try == 2 {
+			return store.Recovery{}, err
+		}
+	}
+}
+
+// finishStartOver empties the account unless that is done already: any pending reset is
+// cancelled and runStartOver runs. A profile without a master slot is already emptied.
+func (h *Handler) finishStartOver(ctx context.Context, user string) *response {
+	p, err := h.Store.GetProfile(ctx, user)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		res := internal(err)
+		return &res
+	}
+	if p.Slots.Master == "" && p.PendingReset == nil {
+		return nil
+	}
+	if p.PendingReset != nil {
+		if err := h.Resets.Cancel(ctx, user, *p.PendingReset); err != nil && !errors.Is(err, store.ErrNotFound) {
+			res := internal(err)
+			return &res
+		}
+	}
+	if err := h.runStartOver(ctx, user); err != nil {
+		res := internal(err)
+		return &res
+	}
+	return nil
+}
+
 // runStartOver empties the account (TPASS-233 AC3): TOTP off and every session ended first,
 // then every entry deleted and the profile's keys removed, so a failure before the last step
 // leaves the vault as it was and the whole run can go again.
@@ -169,25 +233,15 @@ func (h *Handler) runStartOver(ctx context.Context, user string) error {
 
 // readyStartOver runs a claimed startOver reset when its timer fires: the account is emptied,
 // the RECOVERY record says the email code alone can finish it for 7 days, and the email says so.
+//
+// The marker is written first: while the vault is still there, a failure leaves the claimed
+// reset restorable for the retry, and once the marker exists an email code also finishes it.
 func (h *Handler) readyStartOver(ctx context.Context, user string) error {
-	if err := h.runStartOver(ctx, user); err != nil {
+	if _, err := h.markStartOverReady(ctx, user, true); err != nil {
 		return err
 	}
-	now := h.Now().UTC()
-	until := now.Add(startOverReadyFor)
-	for try := 0; ; try++ {
-		r, err := h.Store.GetRecovery(ctx, user)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		next := store.Recovery{EmailHash: r.EmailHash, SentAt: r.SentAt, StartOverReadyUntil: until.Format(time.RFC3339), TTL: until.Unix()}
-		err = h.Store.PutRecovery(ctx, user, r.Version, next)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, store.ErrConflict) || try == 2 {
-			return err
-		}
+	if err := h.runStartOver(ctx, user); err != nil {
+		return err
 	}
 	email, err := h.MFA.Email(ctx, user)
 	if err != nil || email == "" {
