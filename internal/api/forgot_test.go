@@ -583,13 +583,18 @@ func TestRecoveryCompletionIsOneAtATime(t *testing.T) {
 	}
 }
 
-// profileHookStore runs after once, right after the first GetProfile read.
+// profileHookStore runs before once, right before the first GetProfile read, and after once,
+// right after it.
 type profileHookStore struct {
 	store.Store
-	after func()
+	before, after func()
 }
 
 func (s *profileHookStore) GetProfile(ctx context.Context, user string) (store.Profile, error) {
+	if f := s.before; f != nil {
+		s.before = nil
+		f()
+	}
 	p, err := s.Store.GetProfile(ctx, user)
 	if f := s.after; f != nil {
 		s.after = nil

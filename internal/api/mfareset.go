@@ -276,6 +276,16 @@ func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 		// The reset is still on the profile (firing), so the Lambda's retry of the same event
 		// claims it again and runs the steps once more.
 		return h.readyRecovery(ctx, f.UserID, r)
+	case reset.TypeStartOver:
+		if err := h.readyStartOver(ctx, f.UserID); err != nil {
+			// Until the profile's keys are removed (the last step) the reset can go back, so
+			// the Lambda's retry runs it again.
+			if restoreErr := h.Resets.Restore(ctx, f.UserID, r); restoreErr != nil {
+				slog.ErrorContext(ctx, "claimed reset not restored", "error", restoreErr)
+			}
+			return err
+		}
+		return nil
 	default:
 		slog.ErrorContext(ctx, "unknown reset type", "type", f.Type)
 		return nil

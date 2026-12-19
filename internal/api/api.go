@@ -80,6 +80,9 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 
 	// TLP-039 the authenticator is lost too: a timed recovery.
 	"POST /recovery/request-wait": (*Handler).recoveryRequestWait,
+
+	// TLP-042 start over when recovery is impossible.
+	"POST /recovery/start-over": (*Handler).recoveryStartOver,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response

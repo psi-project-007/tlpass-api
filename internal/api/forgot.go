@@ -75,10 +75,7 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 		return err
 	}
 	p, err := h.Store.GetProfile(ctx, user)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && p.Slots.Master == "") {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	prev, err := h.Store.GetRecovery(ctx, user)
@@ -86,6 +83,10 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 		return err
 	}
 	now := h.Now().UTC()
+	// A set-up vault, or an emptied one whose start-over waits to be finished (TLP-042).
+	if p.Slots.Master == "" && !startOverReady(prev, now) {
+		return nil
+	}
 	if sent, err := time.Parse(time.RFC3339, prev.SentAt); err == nil && now.Sub(sent) < recoveryResendGap {
 		return nil
 	}
@@ -106,6 +107,13 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 	next := store.Recovery{
 		EmailHash: emailHash, CodeHash: verify.Hash(code), SentAt: now.Format(time.RFC3339),
 		CodeExpiresAt: now.Add(recoveryCodeTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now),
+		StartOverReadyUntil: prev.StartOverReadyUntil, EmptyingUntil: prev.EmptyingUntil,
+	}
+	if prev.StartOverReadyUntil != "" {
+		// Keep the record until the ready start-over runs out.
+		if until, err := time.Parse(time.RFC3339, prev.StartOverReadyUntil); err == nil {
+			next.TTL = until.Unix()
+		}
 	}
 	if err := h.Store.PutRecovery(ctx, user, prev.Version, next); err != nil {
 		return err
@@ -141,37 +149,11 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	}
 	email := strings.TrimSpace(body.Email)
 	invalid := errorResponse(http.StatusBadRequest, "invalid_code")
-	user, err := h.Store.FindUser(ctx, EmailHash(email))
-	if errors.Is(err, store.ErrNotFound) {
-		return invalid
-	}
-	if err != nil {
-		return internal(err)
-	}
-	r, err := h.Store.GetRecovery(ctx, user)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && r.CodeHash == "") {
-		return invalid
-	}
-	if err != nil {
-		return internal(err)
+	user, r, res := h.checkRecoveryCode(ctx, email, body.Code)
+	if res != nil {
+		return *res
 	}
 	now := h.Now().UTC()
-	if r.CodeAttempts >= maxRecoveryTries {
-		return errorResponse(http.StatusTooManyRequests, "code_locked")
-	}
-	if exp, err := time.Parse(time.RFC3339, r.CodeExpiresAt); err != nil || !now.Before(exp) {
-		return errorResponse(http.StatusGone, "code_expired")
-	}
-	if subtle.ConstantTimeCompare([]byte(verify.Hash(body.Code)), []byte(r.CodeHash)) != 1 {
-		attempts, err := h.countWrongCode(ctx, user, r)
-		if err != nil {
-			return internal(err)
-		}
-		if attempts >= maxRecoveryTries {
-			return errorResponse(http.StatusTooManyRequests, "code_locked")
-		}
-		return invalid
-	}
 
 	p, err := h.Store.GetProfile(ctx, user)
 	if errors.Is(err, store.ErrNotFound) {
@@ -297,6 +279,10 @@ func (h *Handler) recoveryMFA(ctx context.Context, req request) response {
 	if res != nil {
 		return *res
 	}
+	if r.StartOver {
+		// A start-over token only sets the new master password (TLP-042).
+		return errorResponse(http.StatusForbidden, "invalid_token")
+	}
 	if !r.MFAProven {
 		if r.MFAAttempts >= maxRecoveryTries {
 			return errorResponse(http.StatusTooManyRequests, "mfa_locked")
@@ -367,8 +353,7 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 		MasterSlot    string    `json:"masterSlot"`
 		AuthHash      string    `json:"authHash"`
 	}
-	if !decode(req, &body) || len(body.RecoveryToken) > 200 || !validKDF(body.KDF) ||
-		!envelope.MatchString(body.MasterSlot) || !authHash.MatchString(body.AuthHash) {
+	if !decode(req, &body) || len(body.RecoveryToken) > 200 || !authHash.MatchString(body.AuthHash) {
 		return errorResponse(http.StatusBadRequest, "invalid_request")
 	}
 	if h.Recovery == nil || h.Passwords == nil || h.MFA == nil {
@@ -377,6 +362,12 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	user, r, res := h.recoveryAttempt(ctx, body.RecoveryToken)
 	if res != nil {
 		return *res
+	}
+	if r.StartOver {
+		return h.completeStartOver(ctx, body.RecoveryToken, user, r, body.AuthHash)
+	}
+	if !validKDF(body.KDF) || !envelope.MatchString(body.MasterSlot) {
+		return errorResponse(http.StatusBadRequest, "invalid_request")
 	}
 	if !r.MFAProven {
 		return errorResponse(http.StatusForbidden, "mfa_required")
@@ -458,7 +449,7 @@ func (h *Handler) claimCompletion(ctx context.Context, token string, r store.Rec
 		} else {
 			next.CompletingHash = payload
 			next.TokenExpiresAt = now.Add(completionHold).Format(time.RFC3339)
-			next.TTL = store.RecoveryTTL(now.Add(completionHold))
+			next.TTL = max(r.TTL, store.RecoveryTTL(now.Add(completionHold)))
 		}
 		next.CompletingUntil = now.Add(completionLease).Format(time.RFC3339)
 		// The token stays valid at least as long as the lease, so everything that waits for a
@@ -512,6 +503,47 @@ func (h *Handler) finishRecovery(ctx context.Context, user string) error {
 		}
 	}
 	return nil
+}
+
+// checkRecoveryCode checks the emailed code of a recovery attempt: an unknown email, no code or
+// a wrong one is 400 invalid_code, an expired one 410 code_expired, and after 5 wrong ones 429
+// code_locked. A wrong code is counted, parallel ones too (countWrongCode).
+func (h *Handler) checkRecoveryCode(ctx context.Context, email, code string) (string, store.Recovery, *response) {
+	fail := func(r response) (string, store.Recovery, *response) { return "", store.Recovery{}, &r }
+	invalid := errorResponse(http.StatusBadRequest, "invalid_code")
+	user, err := h.Store.FindUser(ctx, EmailHash(email))
+	if errors.Is(err, store.ErrNotFound) {
+		return fail(invalid)
+	}
+	if err != nil {
+		return fail(internal(err))
+	}
+	r, err := h.Store.GetRecovery(ctx, user)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && r.CodeHash == "") {
+		return fail(invalid)
+	}
+	if err != nil {
+		return fail(internal(err))
+	}
+	now := h.Now().UTC()
+	if r.CodeAttempts >= maxRecoveryTries {
+		return fail(errorResponse(http.StatusTooManyRequests, "code_locked"))
+	}
+	if exp, err := time.Parse(time.RFC3339, r.CodeExpiresAt); err != nil || !now.Before(exp) {
+		return fail(errorResponse(http.StatusGone, "code_expired"))
+	}
+	if subtle.ConstantTimeCompare([]byte(verify.Hash(code)), []byte(r.CodeHash)) != 1 {
+		attempts, err := h.countWrongCode(ctx, user, r)
+		if err != nil {
+			return fail(internal(err))
+		}
+		if attempts >= maxRecoveryTries {
+			return fail(errorResponse(http.StatusTooManyRequests, "code_locked"))
+		}
+		return fail(invalid)
+	}
+
+	return user, r, nil
 }
 
 // endRecoveryReset removes a recovery reset (TLP-039) once the recovery is complete: a ready
