@@ -98,7 +98,13 @@ type transactDB struct {
 
 func (f *transactDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
 	var sks []string
-	for _, w := range in.TransactItems {
+	items := in.TransactItems
+	// The last write is the fence check (fence.go); no fence is set here, so it passes.
+	if last := items[len(items)-1]; last.ConditionCheck == nil || last.ConditionCheck.Key["SK"].(*types.AttributeValueMemberS).Value != fenceSK {
+		return nil, errors.New("no fence check")
+	}
+	items = items[:len(items)-1]
+	for _, w := range items {
 		if aws.ToString(w.Put.ConditionExpression) != "attribute_not_exists(PK)" {
 			return nil, errors.New("unconditional put")
 		}
@@ -108,7 +114,8 @@ func (f *transactDB) TransactWriteItems(_ context.Context, in *dynamodb.Transact
 	if n := len(f.calls) - 1; n < len(f.answers) && f.answers[n] != nil {
 		return nil, f.answers[n]
 	}
-	reasons := make([]types.CancellationReason, len(sks))
+	reasons := make([]types.CancellationReason, len(sks)+1)
+	reasons[len(sks)].Code = aws.String("None")
 	failed := false
 	for i, sk := range sks {
 		reasons[i].Code = aws.String("None")
