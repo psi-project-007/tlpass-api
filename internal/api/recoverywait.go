@@ -37,6 +37,10 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 	if res != nil {
 		return *res
 	}
+	// A completion that claimed this token keeps it to finish; a wait must not use it up.
+	if completionClaimed(r, h.Now()) {
+		return errorResponse(http.StatusConflict, "recovery_in_progress")
+	}
 	if r.StartOver {
 		// A start-over token only sets the new master password (TLP-042).
 		return errorResponse(http.StatusForbidden, "invalid_token")
@@ -80,13 +84,16 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 		if cerr := h.Resets.Cancel(ctx, user, pending); cerr != nil {
 			slog.ErrorContext(ctx, "recovery wait not stopped after the token stayed", "error", cerr)
 		}
+		if errors.Is(err, errCompletionClaimed) {
+			return errorResponse(http.StatusConflict, "recovery_in_progress")
+		}
 		return internal(fmt.Errorf("recovery token not used up: %w", err))
 	}
 	return jsonResponse(http.StatusAccepted, map[string]string{"completesAt": pending.CompletesAt})
 }
 
-// readyRecovery completes the wait of a claimed recovery reset (TPASS-227): the TOTP device is
-// removed (old codes stop working), every session ends, and the reset is stored again as ready
+// readyRecovery completes the wait of a claimed (firing) recovery reset (TPASS-227): the TOTP
+// device is removed (old codes stop working), every session ends, and the reset is marked ready
 // for reset.ReadyFor, so the email code and recovery key release the recovery slot without MFA.
 // An email says the recovery can be finished.
 func (h *Handler) readyRecovery(ctx context.Context, user string, r store.PendingReset) error {
@@ -102,10 +109,14 @@ func (h *Handler) readyRecovery(ctx context.Context, user string, r store.Pendin
 	if err != nil {
 		return fmt.Errorf("sessions not ended for a ready recovery: %w", err)
 	}
-	ready := r
-	ready.Ready = true
-	ready.ReadyUntil = h.Now().UTC().Add(reset.ReadyFor).Format(time.RFC3339)
-	if err := h.Store.StartPendingReset(ctx, user, ready); err != nil {
+	// Only the firing reset turns ready: if a completion or a cancel removed it meanwhile, the
+	// recovery is over and nothing may skip MFA again.
+	err = h.Store.ReadyPendingReset(ctx, user, r.ScheduleName, h.Now().UTC().Add(reset.ReadyFor).Format(time.RFC3339))
+	if errors.Is(err, store.ErrNotFound) {
+		slog.InfoContext(ctx, "recovery reset ended while it fired")
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	email, err := h.MFA.Email(ctx, user)
@@ -126,11 +137,18 @@ func (h *Handler) tellLink(ctx context.Context, email, subject, text, link strin
 	}
 }
 
+// errCompletionClaimed: a recovery completion claimed the token, so it is not used up here.
+var errCompletionClaimed = errors.New("recovery completion claimed the token")
+
 // useUpRecoveryToken deletes the recovery record that holds token. When the record changed
 // since it was read, it is read again: a record that no longer holds the token is fine (the
-// token is already unusable); one that still does is deleted at its new version.
+// token is already unusable); one that still does is deleted at its new version, unless a
+// completion has claimed it meanwhile (errCompletionClaimed: that completion keeps it).
 func (h *Handler) useUpRecoveryToken(ctx context.Context, token, user string, r store.Recovery) error {
 	for try := 0; try < 3; try++ {
+		if completionClaimed(r, h.Now()) {
+			return errCompletionClaimed
+		}
 		err := h.Store.DeleteRecovery(ctx, user, r.Version)
 		if err == nil || errors.Is(err, store.ErrNotFound) {
 			return nil

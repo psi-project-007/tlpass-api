@@ -301,3 +301,68 @@ func TestRecoveryWaitUsesUpTheToken(t *testing.T) {
 		t.Fatalf("used token started the wait again: %d", s)
 	}
 }
+
+// hookMFA runs during once, as the timer's ready step starts removing the TOTP device.
+type hookMFA struct {
+	*fakeMFA
+	during func()
+}
+
+func (f *hookMFA) DisableMFA(ctx context.Context, user string) error {
+	if d := f.during; d != nil {
+		f.during = nil
+		d()
+	}
+	return f.fakeMFA.DisableMFA(ctx, user)
+}
+
+// A recovery completed with MFA while the wait's timer is firing stays complete: the reset is
+// still on the profile (firing), so the completion removes it, and the timer's ready step then
+// finds it gone and does not let a later email code skip MFA. Fake data.
+func TestRecoveryCompletedWhileTheTimerFires(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	requestWait(t, w.h, res["recoveryToken"].(string))
+	*w.now = w.now.Add(time.Minute)
+	_, res = provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	if s, res := recoveryMFA(t, w.h, token, rightTOTP); s != http.StatusOK {
+		t.Fatalf("mfa: %d %v", s, res)
+	}
+	var done int
+	w.h.MFA = &hookMFA{fakeMFA: w.mfa, during: func() { done, _ = completeRecovery(t, w.h, token) }}
+	w.fire(t)
+	if done != http.StatusNoContent {
+		t.Fatalf("completion during the timer: %d", done)
+	}
+	if p, _ := w.h.Store.GetProfile(context.Background(), userA); p.PendingReset != nil {
+		t.Fatalf("reset after completion: %+v", p.PendingReset)
+	}
+	*w.now = w.now.Add(time.Minute)
+	if _, res = provenToken(t, w.h); res["waited"] != nil {
+		t.Fatalf("verify after completion skips MFA: %v", res)
+	}
+}
+
+// A token whose completion is claimed (it changed the slot, then failed) cannot start a wait:
+// 409 recovery_in_progress, and the completion's retry still finishes. Fake data.
+func TestRecoveryWaitRefusesAClaimedToken(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, w.h, token, rightTOTP)
+	cognito := w.h.Passwords.(*fakeCognito)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, w.h, token); s != http.StatusInternalServerError {
+		t.Fatalf("Cognito down: %d", s)
+	}
+	if s, res := requestWait(t, w.h, token); s != http.StatusConflict || res["error"] != "recovery_in_progress" {
+		t.Fatalf("wait on a claimed token: %d %v", s, res)
+	}
+	if len(w.timers.set) != 0 {
+		t.Fatalf("timer set: %v", w.timers.set)
+	}
+	if s, res := completeRecovery(t, w.h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+}

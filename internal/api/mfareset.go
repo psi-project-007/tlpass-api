@@ -131,6 +131,9 @@ func (h *Handler) startMFAReset(ctx context.Context, user, email string) respons
 		}
 		return errorResponse(http.StatusConflict, "reset_pending")
 	}
+	if errors.Is(err, store.ErrClosed) {
+		return errorResponse(http.StatusGone, "account_closed")
+	}
 	if err != nil {
 		return internal(err)
 	}
@@ -266,13 +269,9 @@ func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 		}
 		return nil
 	case reset.TypeRecovery:
-		if err := h.readyRecovery(ctx, f.UserID, r); err != nil {
-			if restoreErr := h.Resets.Restore(ctx, f.UserID, r); restoreErr != nil {
-				slog.ErrorContext(ctx, "claimed reset not restored", "error", restoreErr)
-			}
-			return err
-		}
-		return nil
+		// The reset is still on the profile (firing), so the Lambda's retry of the same event
+		// claims it again and runs the steps once more.
+		return h.readyRecovery(ctx, f.UserID, r)
 	case reset.TypeStartOver:
 		if err := h.readyStartOver(ctx, f.UserID); err != nil {
 			// Until the profile's keys are removed (the last step) the reset can go back, so

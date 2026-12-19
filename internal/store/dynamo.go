@@ -721,8 +721,9 @@ func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID, at string) erro
 	if err != nil {
 		return err
 	}
-	// The fence check keeps a permanent-delete record from landing after a start-over listed
-	// the keys (see fence.go); the entry is being deleted anyway, so that reads as not found.
+	// The fence check keeps a permanent-delete record from landing after an account deletion or
+	// a start-over listed the keys (see fence.go); the entry is being deleted anyway, so that
+	// reads as not found.
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			d.fenceCheck(userID, time.Now()),

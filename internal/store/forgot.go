@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -49,6 +50,21 @@ type Recovery struct {
 type RecoveredMaster struct {
 	KDF        KDF
 	MasterSlot string
+	// StaleBefore: a master password change whose pending slot was set at or after this time
+	// may still write Cognito or roll it back, so the recovery waits (ErrExists) rather than
+	// remove that slot (the change's own changeStale rule).
+	StaleBefore string
+}
+
+// CompletionClaimed: a recovery completion has claimed this record's token (CompletingHash)
+// and the token is still valid, so the completion may still write the slot and the password.
+// A master password change does not start meanwhile (SetPendingMaster).
+func (r Recovery) CompletionClaimed(now time.Time) bool {
+	if r.CompletingHash == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, r.TokenExpiresAt)
+	return err == nil && now.Before(exp)
 }
 
 // RecoveryStore keeps the RECOVERY record and writes the result of a recovery (TLP-038).
@@ -112,7 +128,7 @@ func (d *Dynamo) DeleteRecovery(ctx context.Context, userID string, prev int) er
 }
 
 func (d *Dynamo) SetRecoveredMaster(ctx context.Context, userID, emailHash string, m RecoveredMaster) error {
-	vals, err := attributevalue.MarshalMap(map[string]any{":kdf": m.KDF, ":slot": m.MasterSlot, ":user": userID})
+	vals, err := attributevalue.MarshalMap(map[string]any{":kdf": m.KDF, ":slot": m.MasterSlot, ":user": userID, ":stale": m.StaleBefore})
 	if err != nil {
 		return err
 	}
@@ -123,8 +139,11 @@ func (d *Dynamo) SetRecoveredMaster(ctx context.Context, userID, emailHash strin
 				Key:       key(userPK(userID), profileSK),
 				UpdateExpression: aws.String("SET kdf = :kdf, slots.master = :slot " +
 					"REMOVE slots.masterPending, masterPendingSetAt, recoveryConfirmedAt"),
-				ConditionExpression:       aws.String("attribute_exists(slots)"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{":kdf": vals[":kdf"], ":slot": vals[":slot"]},
+				// A running master password change keeps its pending slot (see StaleBefore).
+				ConditionExpression: aws.String("attribute_exists(slots) AND " +
+					"(attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
+				ExpressionAttributeValues:           map[string]types.AttributeValue{":kdf": vals[":kdf"], ":slot": vals[":slot"], ":stale": vals[":stale"]},
+				ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 			}},
 			{Update: &types.Update{
 				TableName:        &d.Table,
@@ -136,6 +155,13 @@ func (d *Dynamo) SetRecoveredMaster(ctx context.Context, userID, emailHash strin
 			}},
 		},
 	})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 && aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+		if _, ok := tce.CancellationReasons[0].Item["slots"]; ok {
+			return ErrExists
+		}
+		return ErrNotFound
+	}
 	if isConditionFailed(err) {
 		return ErrNotFound
 	}
@@ -192,6 +218,9 @@ func (m *Memory) SetRecoveredMaster(_ context.Context, userID, emailHash string,
 	}
 	if _, ok := m.prelogins[emailHash]; !ok {
 		return ErrNotFound
+	}
+	if p.MasterPendingSetAt != "" && p.MasterPendingSetAt >= rm.StaleBefore {
+		return ErrExists
 	}
 	p.KDF, p.Slots.Master, p.Slots.MasterPending = rm.KDF, rm.MasterSlot, ""
 	p.MasterPendingSetAt, p.RecoveryConfirmedAt = "", ""

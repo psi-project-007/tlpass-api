@@ -95,6 +95,11 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 		// finish; a new code must not replace it (the retry would then fail half done).
 		return nil
 	}
+	if mfaClaimLive(prev, now) {
+		// A /recovery/mfa request is proving MFA now and may still give Cognito a temporary
+		// password; replacing its record would let a second attempt run beside it.
+		return nil
+	}
 	code, err := verify.NewCode()
 	if err != nil {
 		return err
@@ -203,6 +208,33 @@ func (h *Handler) recoveryVerify(ctx context.Context, req request) response {
 	return jsonResponse(http.StatusOK, map[string]string{"recoveryToken": user + "." + token})
 }
 
+// countWrongCode adds one wrong try to the code r holds and returns the count. Parallel wrong
+// tries each count: a versioned write that loses is sent again on the record as it is now, as
+// long as that record still holds the same code (a new code or a used one has nothing to count).
+func (h *Handler) countWrongCode(ctx context.Context, user string, r store.Recovery) (int, error) {
+	code := r.CodeHash
+	for try := 0; try < 10; try++ {
+		next := r
+		next.CodeAttempts++
+		err := h.Store.PutRecovery(ctx, user, r.Version, next)
+		if err == nil {
+			return next.CodeAttempts, nil
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			return 0, err
+		}
+		if r, err = h.Store.GetRecovery(ctx, user); errors.Is(err, store.ErrNotFound) {
+			return 0, nil
+		} else if err != nil {
+			return 0, err
+		}
+		if r.CodeHash != code {
+			return r.CodeAttempts, nil
+		}
+	}
+	return 0, errors.New("wrong recovery code not counted: too many parallel writes")
+}
+
 // recoveryAttempt finds the attempt a recovery token belongs to. Anything but a live token
 // that matches the stored hash is 403 invalid_token.
 func (h *Handler) recoveryAttempt(ctx context.Context, token string) (string, store.Recovery, *response) {
@@ -260,7 +292,7 @@ func (h *Handler) recoveryMFA(ctx context.Context, req request) response {
 		// parallel or delayed one is refused before it touches Cognito, and none can run once
 		// MFA is proven and completion may have set the real password.
 		now := h.Now().UTC()
-		if until, err := time.Parse(time.RFC3339, r.MFAClaimUntil); err == nil && now.Before(until) {
+		if mfaClaimLive(r, now) {
 			return errorResponse(http.StatusConflict, "mfa_in_progress")
 		}
 		claimed := r
@@ -347,7 +379,14 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	}
 	// Every step from here can run again: a failure answers 500 and keeps the claimed token,
 	// so the same request finishes the job, sessions and email included.
-	err := h.Store.SetRecoveredMaster(ctx, user, r.EmailHash, store.RecoveredMaster{KDF: body.KDF, MasterSlot: body.MasterSlot})
+	// A master password change that is still running (its pending slot is under changeStale
+	// old) could write or roll back Cognito after this; the claim keeps the token, so the same
+	// request is sent again once that change has finished or gone stale.
+	err := h.Store.SetRecoveredMaster(ctx, user, r.EmailHash, store.RecoveredMaster{
+		KDF: body.KDF, MasterSlot: body.MasterSlot, StaleBefore: h.Now().UTC().Add(-changeStale).Format(time.RFC3339Nano)})
+	if errors.Is(err, store.ErrExists) {
+		return errorResponse(http.StatusConflict, "change_in_progress")
+	}
 	if err != nil {
 		return internal(err)
 	}
@@ -441,7 +480,7 @@ func (h *Handler) finishRecovery(ctx context.Context, user string) error {
 
 // checkRecoveryCode checks the emailed code of a recovery attempt: an unknown email, no code or
 // a wrong one is 400 invalid_code, an expired one 410 code_expired, and after 5 wrong ones 429
-// code_locked. A wrong code is counted.
+// code_locked. A wrong code is counted, parallel ones too (countWrongCode).
 func (h *Handler) checkRecoveryCode(ctx context.Context, email, code string) (string, store.Recovery, *response) {
 	fail := func(r response) (string, store.Recovery, *response) { return "", store.Recovery{}, &r }
 	invalid := errorResponse(http.StatusBadRequest, "invalid_code")
@@ -467,12 +506,11 @@ func (h *Handler) checkRecoveryCode(ctx context.Context, email, code string) (st
 		return fail(errorResponse(http.StatusGone, "code_expired"))
 	}
 	if subtle.ConstantTimeCompare([]byte(verify.Hash(code)), []byte(r.CodeHash)) != 1 {
-		next := r
-		next.CodeAttempts++
-		if err := h.Store.PutRecovery(ctx, user, r.Version, next); err != nil && !errors.Is(err, store.ErrConflict) {
+		attempts, err := h.countWrongCode(ctx, user, r)
+		if err != nil {
 			return fail(internal(err))
 		}
-		if next.CodeAttempts >= maxRecoveryTries {
+		if attempts >= maxRecoveryTries {
 			return fail(errorResponse(http.StatusTooManyRequests, "code_locked"))
 		}
 		return fail(invalid)
@@ -514,10 +552,10 @@ const mfaClaimLease = 30 * time.Second
 
 // completionClaimed: a /recovery/complete has claimed this record's token (CompletingHash) and
 // the token is still valid, so the completion can still be retried.
-func completionClaimed(r store.Recovery, now time.Time) bool {
-	if r.CompletingHash == "" {
-		return false
-	}
-	exp, err := time.Parse(time.RFC3339, r.TokenExpiresAt)
-	return err == nil && now.Before(exp)
+func completionClaimed(r store.Recovery, now time.Time) bool { return r.CompletionClaimed(now) }
+
+// mfaClaimLive: a /recovery/mfa request holds this record's MFA claim (mfaClaimLease) now.
+func mfaClaimLive(r store.Recovery, now time.Time) bool {
+	until, err := time.Parse(time.RFC3339, r.MFAClaimUntil)
+	return err == nil && now.Before(until)
 }
