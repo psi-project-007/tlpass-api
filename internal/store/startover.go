@@ -29,7 +29,7 @@ const startOverFence = 15 * time.Second
 
 func (d *Dynamo) StartOver(ctx context.Context, userID string) error {
 	// No entry may be created once the keys are listed.
-	if err := d.putFence(ctx, userID, time.Now().Add(startOverFence)); err != nil {
+	if err := d.putFence(ctx, userID, time.Now().Add(startOverFence), false); err != nil {
 		return err
 	}
 	var keys []map[string]types.AttributeValue
@@ -80,7 +80,7 @@ func (m *Memory) StartOver(_ context.Context, userID string) error {
 	if _, ok := m.verify[userID]; !ok && !set {
 		return ErrNotFound
 	}
-	m.putFence(userID, time.Now().Add(startOverFence))
+	m.putFence(userID, time.Now().Add(startOverFence), false)
 	delete(m.items, userID)
 	delete(m.gone, userID)
 	for k := range m.resets {

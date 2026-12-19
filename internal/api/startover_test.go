@@ -298,3 +298,49 @@ func TestStartOverRaceIsAConflict(t *testing.T) {
 		t.Fatalf("second: %d %v", s, res)
 	}
 }
+
+// The start-over record lives as long as its 7-day ready marker, also after a token is issued.
+func TestStartOverRecordOutlivesTheToken(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	r, err := h.Store.GetRecovery(context.Background(), userA)
+	if err != nil || r.TTL < h.Now().Add(startOverReadyFor).Unix() {
+		t.Fatalf("record TTL %d, ready until %s (%v)", r.TTL, r.StartOverReadyUntil, err)
+	}
+}
+
+// slowPasswords runs another completion while the first one is setting its password.
+type slowPasswords struct {
+	*fakeCognito
+	during func()
+}
+
+func (s *slowPasswords) SetPassword(ctx context.Context, user, hash string) error {
+	if s.during != nil {
+		during := s.during
+		s.during = nil
+		during()
+	}
+	return s.fakeCognito.SetPassword(ctx, user, hash)
+}
+
+// Two completions of one start-over token with different passwords: the first binds the token,
+// the other is refused before it reaches Cognito. Fake data.
+func TestStartOverCompletionIsBoundToOnePassword(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	_, res := startOver(t, h, startRecovery(t, h), rightTOTP)
+	token := res["recoveryToken"].(string)
+	var other int
+	var otherRes map[string]any
+	h.Passwords = &slowPasswords{fakeCognito: cognito, during: func() {
+		other, otherRes = call(t, h, "POST /recovery/complete", jsonBody(map[string]string{"recoveryToken": token, "authHash": oldHash}), nil, nil)
+	}}
+	if s, res := completeStartOver(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("first: %d %v", s, res)
+	}
+	if other != http.StatusConflict || otherRes["error"] != "recovery_in_progress" || len(cognito.set) != 1 || cognito.set[0] != newHash {
+		t.Fatalf("other: %d %v, passwords set %v", other, otherRes, cognito.set)
+	}
+}

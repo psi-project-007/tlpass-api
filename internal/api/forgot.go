@@ -332,7 +332,7 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 		return *res
 	}
 	if r.StartOver {
-		return h.completeStartOver(ctx, user, r, body.AuthHash)
+		return h.completeStartOver(ctx, body.RecoveryToken, user, r, body.AuthHash)
 	}
 	if !validKDF(body.KDF) || !envelope.MatchString(body.MasterSlot) {
 		return errorResponse(http.StatusBadRequest, "invalid_request")
@@ -390,7 +390,7 @@ func (h *Handler) claimCompletion(ctx context.Context, token string, r store.Rec
 		next := r
 		next.CompletingHash = payload
 		next.TokenExpiresAt = h.Now().UTC().Add(completionHold).Format(time.RFC3339)
-		next.TTL = store.RecoveryTTL(h.Now().UTC().Add(completionHold))
+		next.TTL = max(r.TTL, store.RecoveryTTL(h.Now().UTC().Add(completionHold)))
 		err := h.Store.PutRecovery(ctx, user, r.Version, next)
 		if err == nil {
 			next.Version = r.Version + 1

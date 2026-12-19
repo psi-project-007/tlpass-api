@@ -147,7 +147,7 @@ func (h *Handler) startOverToken(ctx context.Context, user string, r store.Recov
 	now := h.Now().UTC()
 	next := store.Recovery{
 		EmailHash: r.EmailHash, SentAt: r.SentAt, TokenHash: verify.Hash(token),
-		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: store.RecoveryTTL(now),
+		TokenExpiresAt: now.Add(recoveryTokenTTL).Format(time.RFC3339), TTL: max(store.RecoveryTTL(now), readyTTL(r)),
 		MFAProven: true, StartOver: true, StartOverReadyUntil: r.StartOverReadyUntil,
 	}
 	if err := h.Store.PutRecovery(ctx, user, r.Version, next); errors.Is(err, store.ErrConflict) {
@@ -256,10 +256,16 @@ func (h *Handler) readyStartOver(ctx context.Context, user string) error {
 
 // completeStartOver sets the new master password's Auth Hash on the emptied account (TLP-042)
 // and uses up the token. The new vault comes from the usual first login (POST /profile).
-func (h *Handler) completeStartOver(ctx context.Context, user string, r store.Recovery, authHash string) response {
+func (h *Handler) completeStartOver(ctx context.Context, token, user string, r store.Recovery, authHash string) response {
 	if p, err := h.Store.GetProfile(ctx, user); err == nil && p.Slots.Master != "" {
 		// A vault was set up again since: the token no longer applies.
 		return errorResponse(http.StatusForbidden, "invalid_token")
+	}
+	// The first request binds the token to its password before Cognito changes: another
+	// request with a different password is refused (409), the same one may retry.
+	r, res := h.claimCompletion(ctx, token, r, verify.Hash("start-over|"+authHash))
+	if res != nil {
+		return *res
 	}
 	if err := h.Passwords.SetPassword(ctx, user, authHash); err != nil {
 		return internal(err)
@@ -268,4 +274,14 @@ func (h *Handler) completeStartOver(ctx context.Context, user string, r store.Re
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+// readyTTL keeps a record with a start-over ready marker until the marker ends, so DynamoDB
+// does not remove it inside the 7 days (0 without a marker).
+func readyTTL(r store.Recovery) int64 {
+	until, err := time.Parse(time.RFC3339, r.StartOverReadyUntil)
+	if err != nil {
+		return 0
+	}
+	return until.Unix()
 }
