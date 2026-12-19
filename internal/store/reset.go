@@ -75,6 +75,10 @@ type ResetStore interface {
 	// ClearPendingReset removes the pending reset only if it is still the one with this
 	// schedule name, so a cancel and the timer cannot both win; ErrNotFound otherwise.
 	ClearPendingReset(ctx context.Context, userID, scheduleName string) error
+	// CancelPendingReset is ClearPendingReset for a cancel by the owner: ErrFiring when the
+	// reset's timer has fired and its steps are running (Firing), so a cancel never reports a
+	// success while the timer still turns MFA off and ends sessions.
+	CancelPendingReset(ctx context.Context, userID, scheduleName string) error
 	// AddRecoveryFailure counts one wrong recovery key. The MaxRecoveryAttempts-th in a row
 	// sets the block until now + RecoveryBlock and starts the count again; blocked is true
 	// only for the call that set it, so one email goes out.
@@ -141,6 +145,17 @@ func (m *Memory) ClearPendingReset(_ context.Context, userID, scheduleName strin
 	p.PendingReset = nil
 	m.profiles[userID] = p
 	return nil
+}
+
+func (m *Memory) CancelPendingReset(ctx context.Context, userID, scheduleName string) error {
+	m.mu.Lock()
+	p, ok := m.profiles[userID]
+	firing := ok && p.PendingReset != nil && p.PendingReset.ScheduleName == scheduleName && p.PendingReset.Firing
+	m.mu.Unlock()
+	if firing {
+		return ErrFiring
+	}
+	return m.ClearPendingReset(ctx, userID, scheduleName)
 }
 
 func (m *Memory) AddRecoveryFailure(_ context.Context, userID string, now time.Time) (bool, error) {
@@ -220,6 +235,29 @@ func (d *Dynamo) ReadyPendingReset(ctx context.Context, userID, scheduleName, re
 func (d *Dynamo) ClearPendingReset(ctx context.Context, userID, scheduleName string) error {
 	return d.updateProfile(ctx, userID, "REMOVE pendingReset", "pendingReset.scheduleName = :name",
 		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}})
+}
+
+func (d *Dynamo) CancelPendingReset(ctx context.Context, userID, scheduleName string) error {
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                           &d.Table,
+		Key:                                 key(userPK(userID), profileSK),
+		UpdateExpression:                    aws.String("REMOVE pendingReset"),
+		ConditionExpression:                 aws.String("pendingReset.scheduleName = :name AND attribute_not_exists(pendingReset.firing)"),
+		ExpressionAttributeValues:           map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}},
+		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	})
+	var ccf *types.ConditionalCheckFailedException
+	if errors.As(err, &ccf) {
+		var cur Profile
+		if uerr := attributevalue.UnmarshalMap(ccf.Item, &cur); uerr != nil {
+			return uerr
+		}
+		if cur.PendingReset != nil && cur.PendingReset.ScheduleName == scheduleName && cur.PendingReset.Firing {
+			return ErrFiring
+		}
+		return ErrNotFound
+	}
+	return err
 }
 
 // AddRecoveryFailure is one atomic ADD; the call that reaches the limit then sets the block

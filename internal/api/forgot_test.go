@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
 
@@ -437,7 +439,7 @@ func TestRecoveryWaitsForARunningPasswordChange(t *testing.T) {
 	token := res["recoveryToken"].(string)
 	recoveryMFA(t, h, token, rightTOTP)
 	at := now.UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, "running", at.Format(time.RFC3339Nano), at.Add(-changeStale).Format(time.RFC3339Nano)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, "running", at.Format(time.RFC3339Nano), at.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := completeRecovery(t, h, token); s != http.StatusConflict || res["error"] != "change_in_progress" {
@@ -531,5 +533,89 @@ func TestRecoveryCountsParallelWrongCodes(t *testing.T) {
 	}
 	if s, _ := verifyRecovery(t, h, code, rightKey); s != http.StatusTooManyRequests {
 		t.Fatalf("right code after the lock: %d", s)
+	}
+}
+
+// hookPasswords runs before once, inside the first SetPassword call.
+type hookPasswords struct {
+	*fakeCognito
+	before func()
+}
+
+func (p *hookPasswords) SetPassword(ctx context.Context, user, hash string) error {
+	if f := p.before; f != nil {
+		p.before = nil
+		f()
+	}
+	return p.fakeCognito.SetPassword(ctx, user, hash)
+}
+
+// One completion writes at a time, even with the same payload: a copy sent while the first
+// still writes is refused, so it cannot use the token up under the first. A failed
+// completion gives its lease back, so its retry goes through at once. Fake data.
+func TestRecoveryCompletionIsOneAtATime(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	ctx := context.Background()
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("failing completion: %d", s)
+	}
+	hook := &hookPasswords{fakeCognito: cognito}
+	h.Passwords = hook
+	var inner int
+	var innerRes map[string]any
+	hook.before = func() { inner, innerRes = completeRecovery(t, h, token) }
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if inner != http.StatusConflict || innerRes["error"] != "recovery_in_progress" {
+		t.Fatalf("copy while the first writes: %d %v", inner, innerRes)
+	}
+	if _, err := h.Store.GetRecovery(ctx, userA); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("token not used up: %v", err)
+	}
+	if len(cognito.set) != 2 {
+		t.Errorf("password writes: %v", cognito.set)
+	}
+}
+
+// profileHookStore runs after once, right after the first GetProfile read.
+type profileHookStore struct {
+	store.Store
+	after func()
+}
+
+func (s *profileHookStore) GetProfile(ctx context.Context, user string) (store.Profile, error) {
+	p, err := s.Store.GetProfile(ctx, user)
+	if f := s.after; f != nil {
+		s.after = nil
+		f()
+	}
+	return p, err
+}
+
+// A master password change that read the profile before a recovery completed stops when it
+// stores its slot (409 master_changed), before Cognito, and the recovered slot stays.
+func TestMasterChangeStopsAfterARecovery(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	if err := h.Store.CreateSession(context.Background(), userA, session.New("jti-here", "test", "", h.Now())); err != nil {
+		t.Fatal(err)
+	}
+	h.Store = &profileHookStore{Store: h.Store, after: func() {
+		if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+			t.Errorf("completion: %d %v", s, res)
+		}
+	}}
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "master_changed" {
+		t.Fatalf("change from before the recovery: %d %v", s, res)
+	}
+	if p := profileOf(t, h); p.Slots.MasterPending != "" || p.Slots.Master != newSlot2 || len(cognito.set) != 1 {
+		t.Errorf("stale change stored: %+v %v", p.Slots, cognito.set)
 	}
 }

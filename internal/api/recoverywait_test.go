@@ -366,3 +366,24 @@ func TestRecoveryWaitRefusesAClaimedToken(t *testing.T) {
 		t.Fatalf("retry: %d %v", s, res)
 	}
 }
+
+// A cancel that arrives while the wait's timer is firing is refused (409 reset_completing):
+// the timer turns MFA off and ends sessions anyway, so a cancel must not report success. The
+// reset then becomes ready as usual. Fake data.
+func TestRecoveryWaitCancelRefusedWhileTheTimerFires(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	requestWait(t, w.h, res["recoveryToken"].(string))
+	var cancel int
+	var cancelRes map[string]any
+	w.h.MFA = &hookMFA{fakeMFA: w.mfa, during: func() {
+		cancel, cancelRes = call(t, w.h, "DELETE /profile/pending-reset", "", nil, map[string]string{"sub": userA})
+	}}
+	w.fire(t)
+	if cancel != http.StatusConflict || cancelRes["error"] != "reset_completing" {
+		t.Fatalf("cancel while firing: %d %v", cancel, cancelRes)
+	}
+	if p, _ := w.h.Store.GetProfile(context.Background(), userA); p.PendingReset == nil || !p.PendingReset.Ready {
+		t.Fatalf("reset not ready after the timer: %+v", p.PendingReset)
+	}
+}
