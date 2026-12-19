@@ -4,11 +4,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,7 +138,8 @@ func main() {
 		if email := r.Header.Get("X-Local-User"); email != "" {
 			// X-Local-Session stands in for Cognito's origin_jti: the portal's fake login sends a
 			// new one per sign-in, so the sessions list (TLP-009) sees each browser. Without it,
-			// one fixed session per email.
+			// one fixed session per email. There is no real sign-in here, so every request
+			// counts as a fresh one (auth_time now, TLP-040).
 			hash := api.EmailHash(email)
 			jti := "local-" + hash[32:48]
 			if sid := r.Header.Get("X-Local-Session"); sid != "" {
@@ -144,7 +147,10 @@ func main() {
 			}
 			req.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
-					Claims: map[string]string{"sub": localUser(email), "email": email, "origin_jti": jti},
+					Claims: map[string]string{
+						"sub": localUser(email), "email": email, "origin_jti": jti,
+						"auth_time": strconv.FormatInt(time.Now().Unix(), 10),
+					},
 				},
 			}
 		}
@@ -161,5 +167,15 @@ func main() {
 	})
 
 	log.Printf("local API on http://%s (in-memory, no auth checks)", *addr)
+	// The offline portal keeps its fake Cognito passwords in the browser and updates them after
+	// a master password change (TLP-007); here every change is accepted, and a .test address
+	// may ask for the failure after the Cognito step (TPASS-147).
+	h.Passwords, h.FaultSwitch = localPasswords{}, true
+
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
+
+// localPasswords stands in for Cognito's AdminSetUserPassword.
+type localPasswords struct{}
+
+func (localPasswords) SetPassword(context.Context, string, string) error { return nil }
