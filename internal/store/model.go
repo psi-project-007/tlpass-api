@@ -176,16 +176,21 @@ type Store interface {
 	// ResetWrongUnlock sets lockout.wrongUnlock to 0 for a right master password, named by its
 	// reset id. A reset id already applied changes nothing, so a reset sent again because its
 	// answer was lost cannot clear failures counted after it. The id is kept until
-	// at + UnlockResetTTL. A profile without a count is left as it is.
+	// at + UnlockResetTTL. A profile without a count gets one at 0 with the reset as its
+	// lastReset.
 	ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error
 	// EndWrongUnlocks resets the count and deletes the session together, all or nothing:
 	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
-	// already gone (another request ended it) or there is no profile.
-	EndWrongUnlocks(ctx context.Context, userID, sessionID string) error
+	// already gone (another request ended it) or there is no profile. With gen (the reset
+	// generation the 5th failure was counted in, "" for none) the count is reset only while
+	// lockout.lastReset is still gen; otherwise the session is deleted alone, so failures
+	// counted after a newer right password stay.
+	EndWrongUnlocks(ctx context.Context, userID, sessionID string, gen *string) error
 	// ClearWrongUnlocksFrom sets the count to 0 only while it is still at least seen, the
 	// count a request saw when its session turned out to be ended already. A count that was
-	// reset since and has grown again from other sessions' failures stays.
-	ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int) error
+	// reset since and has grown again from other sessions' failures stays, and so does one in
+	// a reset generation other than gen (when given).
+	ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int, gen *string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error
