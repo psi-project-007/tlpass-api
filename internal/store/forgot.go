@@ -27,6 +27,10 @@ type Recovery struct {
 	TokenExpiresAt string `dynamodbav:"tokenExpiresAt,omitempty"`
 	MFAProven      bool   `dynamodbav:"mfaProven"`
 	MFAAttempts    int    `dynamodbav:"mfaAttempts"`
+	// CompletingHash is the hash of the first /recovery/complete payload. Once set, only that
+	// payload can complete (or retry) the recovery, so two requests can never leave the
+	// master slot and the Cognito password from different passwords.
+	CompletingHash string `dynamodbav:"completingHash,omitempty"`
 	// Version goes up with every write; a write must name the version it read.
 	Version int `dynamodbav:"version"`
 	// TTL lets DynamoDB remove an abandoned attempt (epoch seconds).

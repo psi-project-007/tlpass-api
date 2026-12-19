@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -317,6 +318,13 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	if !r.MFAProven {
 		return errorResponse(http.StatusForbidden, "mfa_required")
 	}
+	kdf, _ := json.Marshal(body.KDF)
+	r, res = h.claimCompletion(ctx, body.RecoveryToken, r, verify.Hash(string(kdf)+"|"+body.MasterSlot+"|"+body.AuthHash))
+	if res != nil {
+		return *res
+	}
+	// Every step from here can run again: a failure answers 500 and keeps the claimed token,
+	// so the same request finishes the job, sessions and email included.
 	err := h.Store.SetRecoveredMaster(ctx, user, r.EmailHash, store.RecoveredMaster{KDF: body.KDF, MasterSlot: body.MasterSlot})
 	if err != nil {
 		return internal(err)
@@ -324,16 +332,54 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	if err := h.Passwords.SetPassword(ctx, user, body.AuthHash); err != nil {
 		return internal(err)
 	}
-	if err := h.Store.DeleteRecovery(ctx, user, r.Version); errors.Is(err, store.ErrConflict) {
-		// The same token completed in a parallel request; that one finishes the rest.
-		return response{StatusCode: http.StatusNoContent, Headers: headers}
-	} else if err != nil {
-		return internal(err)
-	}
 	if err := h.finishRecovery(ctx, user); err != nil {
 		return internal(err)
 	}
+	// A parallel request with the same payload may have used the token up first.
+	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil && !errors.Is(err, store.ErrConflict) {
+		return internal(err)
+	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+// completionHold keeps a claimed recovery's token for retries of its completion.
+const completionHold = time.Hour
+
+// claimCompletion binds the token to the first completion payload (its hash), in one versioned
+// write, before anything changes. The same payload may go on (a retry, or a parallel copy of
+// it); a different one gets 409 recovery_in_progress, so the master slot and the Cognito
+// password always come from the same new password.
+func (h *Handler) claimCompletion(ctx context.Context, token string, r store.Recovery, payload string) (store.Recovery, *response) {
+	user, _, _ := strings.Cut(token, ".")
+	for try := 0; try < 3; try++ {
+		if r.CompletingHash != "" {
+			if subtle.ConstantTimeCompare([]byte(r.CompletingHash), []byte(payload)) != 1 {
+				res := errorResponse(http.StatusConflict, "recovery_in_progress")
+				return r, &res
+			}
+			return r, nil
+		}
+		next := r
+		next.CompletingHash = payload
+		next.TokenExpiresAt = h.Now().UTC().Add(completionHold).Format(time.RFC3339)
+		next.TTL = store.RecoveryTTL(h.Now().UTC().Add(completionHold))
+		err := h.Store.PutRecovery(ctx, user, r.Version, next)
+		if err == nil {
+			next.Version = r.Version + 1
+			return next, nil
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			res := internal(err)
+			return r, &res
+		}
+		// Someone else wrote first: read the record again, through the same token checks.
+		var res *response
+		if _, r, res = h.recoveryAttempt(ctx, token); res != nil {
+			return r, res
+		}
+	}
+	res := errorResponse(http.StatusConflict, "recovery_in_progress")
+	return r, &res
 }
 
 // finishRecovery ends every session (old sign-ins must not outlive a recovery a thief may have
