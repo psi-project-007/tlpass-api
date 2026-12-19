@@ -521,31 +521,49 @@ func (d *Dynamo) PutTestNote(ctx context.Context, address, subject string, at ti
 	return err
 }
 
+// testNotePage limits each GetTestNotes page; tests set it to make several pages.
+var testNotePage int32
+
+// GetTestNotes reads only the unexpired range of the address's notes (sort keys from
+// now - TestMailTTL, a second early so a fraction cannot fall outside) and follows every page,
+// so a busy test address still returns its newest notices.
 func (d *Dynamo) GetTestNotes(ctx context.Context, address string, now time.Time) ([]string, error) {
-	res, err := d.DB.Query(ctx, &dynamodb.QueryInput{
-		TableName:                 &d.Table,
-		KeyConditionExpression:    aws.String("PK = :pk"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": &types.AttributeValueMemberS{Value: testNotePK(address)}},
-		ConsistentRead:            aws.Bool(true),
-		Limit:                     aws.Int32(50),
-	})
-	if err != nil {
-		return nil, err
+	since := now.UTC().Add(-TestMailTTL - time.Second).Format(time.RFC3339)
+	in := &dynamodb.QueryInput{
+		TableName:              &d.Table,
+		KeyConditionExpression: aws.String("PK = :pk AND SK >= :since"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk":    &types.AttributeValueMemberS{Value: testNotePK(address)},
+			":since": &types.AttributeValueMemberS{Value: since},
+		},
+		ConsistentRead: aws.Bool(true),
+	}
+	if testNotePage > 0 {
+		in.Limit = aws.Int32(testNotePage)
 	}
 	out := []string{}
-	for _, av := range res.Items {
-		var r struct {
-			Subject string `dynamodbav:"subject"`
-			TTL     int64  `dynamodbav:"ttl"`
-		}
-		if err := attributevalue.UnmarshalMap(av, &r); err != nil {
+	for {
+		res, err := d.DB.Query(ctx, in)
+		if err != nil {
 			return nil, err
 		}
-		if r.TTL > now.Unix() {
-			out = append(out, r.Subject)
+		for _, av := range res.Items {
+			var r struct {
+				Subject string `dynamodbav:"subject"`
+				TTL     int64  `dynamodbav:"ttl"`
+			}
+			if err := attributevalue.UnmarshalMap(av, &r); err != nil {
+				return nil, err
+			}
+			if r.TTL > now.Unix() {
+				out = append(out, r.Subject)
+			}
 		}
+		if len(res.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = res.LastEvaluatedKey
 	}
-	return out, nil
 }
 
 func (d *Dynamo) PutTestCode(ctx context.Context, address, code string, at time.Time) error {
