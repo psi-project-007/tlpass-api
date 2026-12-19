@@ -26,6 +26,10 @@ const TypeMFA = "mfa"
 // TOTP device is removed and the recovery becomes ready for ReadyFor.
 const TypeRecovery = "recovery"
 
+// TypeStartOver empties an account whose master password and recovery key are both lost
+// (TLP-042), when its wait is over.
+const TypeStartOver = "startOver"
+
 // ReadyFor is how long a ready recovery can be finished (TLP-039: 7 days).
 const ReadyFor = 7 * 24 * time.Hour
 

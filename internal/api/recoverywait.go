@@ -36,6 +36,10 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 	if res != nil {
 		return *res
 	}
+	if r.StartOver {
+		// A start-over token only sets the new master password (TLP-042).
+		return errorResponse(http.StatusForbidden, "invalid_token")
+	}
 	pending, token, err := h.Resets.Start(ctx, user, reset.TypeRecovery)
 	if errors.Is(err, reset.ErrPending) {
 		if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {

@@ -26,7 +26,12 @@ type Recovery struct {
 	TokenHash      string `dynamodbav:"tokenHash,omitempty"`
 	TokenExpiresAt string `dynamodbav:"tokenExpiresAt,omitempty"`
 	MFAProven      bool   `dynamodbav:"mfaProven"`
-	MFAAttempts    int    `dynamodbav:"mfaAttempts"`
+	// StartOver marks a token for finishing a start-over (TLP-042): it sets only the new Auth Hash.
+	StartOver bool `dynamodbav:"startOver,omitempty"`
+	// StartOverReadyUntil is set when a start-over's wait is over and the account was emptied:
+	// until then the email code alone gives a StartOver token (TLP-042).
+	StartOverReadyUntil string `dynamodbav:"startOverReadyUntil,omitempty"`
+	MFAAttempts         int    `dynamodbav:"mfaAttempts"`
 	// Version goes up with every write; a write must name the version it read.
 	Version int `dynamodbav:"version"`
 	// TTL lets DynamoDB remove an abandoned attempt (epoch seconds).

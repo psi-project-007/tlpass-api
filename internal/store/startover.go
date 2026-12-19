@@ -1,0 +1,83 @@
+package store
+
+import (
+	"context"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+// StartOverStore empties an account whose master password and recovery key are both lost
+// (TLP-042, TPASS-233).
+type StartOverStore interface {
+	// StartOver deletes every entry (ITEM#) and permanent-delete record (GONE#), and removes the
+	// slots, the recovery verifier and confirmation, a half-done master password change, any
+	// pending reset and the attempt counters from the profile. The KDF, settings, email state
+	// and creation time stay, so POST /profile can set up a fresh vault for the same account.
+	// Running it again finishes an interrupted run. ErrNotFound when there is no profile.
+	StartOver(ctx context.Context, userID string) error
+}
+
+func (d *Dynamo) StartOver(ctx context.Context, userID string) error {
+	var keys []map[string]types.AttributeValue
+	for _, prefix := range []string{itemPrefix, gonePrefix} {
+		in := &dynamodb.QueryInput{
+			TableName:              &d.Table,
+			KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :p)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":pk": &types.AttributeValueMemberS{Value: userPK(userID)}, ":p": &types.AttributeValueMemberS{Value: prefix},
+			},
+			ProjectionExpression: aws.String("PK, SK"),
+			ConsistentRead:       aws.Bool(true),
+		}
+		for {
+			res, err := d.DB.Query(ctx, in)
+			if err != nil {
+				return err
+			}
+			keys = append(keys, res.Items...)
+			if len(res.LastEvaluatedKey) == 0 {
+				break
+			}
+			in.ExclusiveStartKey = res.LastEvaluatedKey
+		}
+	}
+	for start := 0; start < len(keys); start += batchSize {
+		if err := d.deleteBatch(ctx, keys[start:min(start+batchSize, len(keys))]); err != nil {
+			return err
+		}
+	}
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("REMOVE slots, recoveryVerifier, recoveryConfirmedAt, masterPendingSetAt, pendingReset, " +
+			"lockout, recoveryAttempts, recoveryBlockedUntil"),
+		ConditionExpression: aws.String("attribute_exists(PK)"),
+	})
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (m *Memory) StartOver(_ context.Context, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, set := m.profiles[userID]
+	if _, ok := m.verify[userID]; !ok && !set {
+		return ErrNotFound
+	}
+	delete(m.items, userID)
+	delete(m.gone, userID)
+	for k := range m.resets {
+		if strings.HasPrefix(k, userID+"/") {
+			delete(m.resets, k)
+		}
+	}
+	// Memory keeps a set-up vault only in profiles; the sign-up record in verify stays, so
+	// CreateProfile can set up a fresh vault.
+	delete(m.profiles, userID)
+	return nil
+}
