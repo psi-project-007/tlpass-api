@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TPASS-158: deleting an account removes every record but the sessions (deleted last by the
@@ -152,6 +153,10 @@ func TestCloseAccountFencesResetsAndPermanentDeletes(t *testing.T) {
 			}
 			if err := s.DeleteItem(ctx, "dc1", "t1", "2026-12-19T11:00:00.000000Z"); !errors.Is(err, ErrNotFound) {
 				t.Errorf("permanent delete after the fence: %v", err)
+			}
+			// Neither a reset marker nor a cleared count appears after the deletion listed the records.
+			if err := s.ResetWrongUnlock(ctx, "dc1", "r1", time.Now()); !errors.Is(err, ErrClosed) {
+				t.Errorf("wrong-unlock reset after the fence: %v", err)
 			}
 			// Another account is not fenced.
 			if closing, _ := s.AccountClosing(ctx, "dc2"); closing {

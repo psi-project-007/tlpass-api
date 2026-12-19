@@ -32,6 +32,10 @@ type Recovery struct {
 	// payload can complete (or retry) the recovery, so two requests can never leave the
 	// master slot and the Cognito password from different passwords.
 	CompletingHash string `dynamodbav:"completingHash,omitempty"`
+	// CompletingUntil is the lease of the /recovery/complete request that is writing now. Only
+	// one request holds it, so no copy of the payload can use the token up (DeleteRecovery)
+	// while another copy still has writes to make.
+	CompletingUntil string `dynamodbav:"completingUntil,omitempty"`
 	// MFAClaimUntil is the lease of the /recovery/mfa request that is proving MFA now.
 	MFAClaimUntil string `dynamodbav:"mfaClaimUntil,omitempty"`
 	// Version goes up with every write; a write must name the version it read.

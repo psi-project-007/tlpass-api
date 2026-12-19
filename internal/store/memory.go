@@ -158,9 +158,12 @@ func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string) (int,
 	return p.Lockout.WrongUnlock, nil
 }
 
-func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ time.Time) error {
+func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.signInsFenced(userID, at) {
+		return ErrClosed
+	}
 	if m.resets[userID+"/"+reset] {
 		return nil
 	}

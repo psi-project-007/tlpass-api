@@ -115,6 +115,11 @@ func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingR
 		if delErr := p.Timers.Delete(ctx, r.ScheduleName); delErr != nil {
 			slog.ErrorContext(ctx, "reset timer left for a closed account", "error", delErr)
 		}
+		// The pending record goes too, as when the timer could not be set: the deletion may
+		// already have listed it, and a later retry must not answer reset_pending.
+		if clearErr := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); clearErr != nil {
+			slog.ErrorContext(ctx, "pending reset left for a closed account", "error", clearErr)
+		}
 		if err == nil {
 			err = store.ErrClosed
 		}
