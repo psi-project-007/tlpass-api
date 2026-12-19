@@ -109,3 +109,43 @@ func TestDeleteAccountRetries(t *testing.T) {
 		t.Errorf("after retry: %v, %d sessions", users.deleted, len(liveSessions(t, h)))
 	}
 }
+
+// failSessionStore fails deleting one session, as a throttled table would.
+type failSessionStore struct {
+	store.Store
+	fail string
+}
+
+func (f *failSessionStore) DeleteSession(ctx context.Context, user, id string) error {
+	if id == f.fail {
+		return errors.New("throttled")
+	}
+	return f.Store.DeleteSession(ctx, user, id)
+}
+
+// The asking sign-in's session is deleted only after every other one, so when another
+// session cannot be deleted the same sign-in can send the request again and finish.
+func TestDeleteAccountKeepsTheAskingSessionUntilLast(t *testing.T) {
+	h, users, _ := deleteHandler(t)
+	var other string
+	for _, s := range liveSessions(t, h) {
+		if s != "jti-here" {
+			other = s
+		}
+	}
+	base := h.Store
+	h.Store = &failSessionStore{Store: base, fail: other}
+	if s, _ := call(t, h, "DELETE /account", "", nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("with a session stuck: %d", s)
+	}
+	if _, err := base.GetSession(context.Background(), userA, "jti-here"); err != nil {
+		t.Fatalf("the asking session went first: %v", err)
+	}
+	h.Store = base
+	if s, res := call(t, h, "DELETE /account", "", nil, masterClaims(0)); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if len(users.deleted) != 2 || len(liveSessions(t, h)) != 0 {
+		t.Errorf("after retry: %v, %d sessions", users.deleted, len(liveSessions(t, h)))
+	}
+}

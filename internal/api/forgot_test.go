@@ -307,3 +307,61 @@ func TestRecoveryCompleteCanBeRetried(t *testing.T) {
 		t.Fatalf("passwords %v, sessions %d", cognito.set, sessionCount(t, h))
 	}
 }
+
+// The first completion payload claims the token: a different new password on the same token
+// is refused before anything changes, so the master slot and the Cognito password can never
+// come from two different passwords.
+func TestRecoveryCompleteIsBoundToOnePayload(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("Cognito down: %d", s)
+	}
+	other := `{"recoveryToken":"` + token + `","kdf":` + kdfJSON + `,"masterSlot":"` + oldSlot + `","authHash":"` + oldHash + `"}`
+	if s, res := call(t, h, "POST /recovery/complete", other, nil, nil); s != http.StatusConflict || res["error"] != "recovery_in_progress" {
+		t.Fatalf("another payload: %d %v", s, res)
+	}
+	if len(cognito.set) != 1 {
+		t.Fatalf("the other payload reached Cognito: %v", cognito.set)
+	}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d", s)
+	}
+	p, _ := h.Store.GetProfile(context.Background(), userA)
+	if cognito.set[len(cognito.set)-1] != newHash || p.Slots.Master != newSlot2 {
+		t.Fatalf("password %v, slot %s", cognito.set, p.Slots.Master)
+	}
+}
+
+// Ending the sessions is part of completing: when it fails, the token stays, and the same
+// request ends them and sends the alert.
+func TestRecoveryCompleteKeepsTheTokenUntilSessionsEnd(t *testing.T) {
+	h, _, _, _ := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	base := h.Store
+	var stuck string
+	all, _ := base.ListSessions(context.Background(), userA)
+	stuck = all[0].ID
+	h.Store = &failSessionStore{Store: base, fail: stuck}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("sessions stuck: %d", s)
+	}
+	if n := mfaNotes(t, h); len(n) != 0 {
+		t.Fatalf("alert before the sessions ended: %v", n)
+	}
+	h.Store = base
+	if s, _ := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d", s)
+	}
+	if n := mfaNotes(t, h); sessionCount(t, h) != 0 || len(n) != 1 || n[0] != recoveryDoneSubject+" "+portalBase+"/settings/sessions" {
+		t.Fatalf("sessions %d, notes %v", sessionCount(t, h), n)
+	}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusForbidden {
+		t.Fatalf("token used up: %d", s)
+	}
+}

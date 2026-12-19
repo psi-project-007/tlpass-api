@@ -69,3 +69,33 @@ func TestDeleteAccountContract(t *testing.T) {
 		})
 	}
 }
+
+// TPASS-158: once deletion has begun, no entry can be created, so a save that was already on
+// its way when the sessions ended cannot leave a record behind (single and batch creates).
+func TestDeleteAccountFencesNewEntries(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateItem(ctx, "df1", Item{ID: "before", Data: "d", Priority: "low", LastChangedAt: "t", Version: 1, UpdatedAt: "t"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DeleteAccountData(ctx, "df1", ""); err != nil {
+				t.Fatal(err)
+			}
+			late := Item{ID: "late", Data: "d", Priority: "low", LastChangedAt: "t", Version: 1, UpdatedAt: "t"}
+			if err := s.CreateItem(ctx, "df1", late); !errors.Is(err, ErrClosed) {
+				t.Errorf("single create after deletion: %v", err)
+			}
+			if _, _, err := s.CreateItems(ctx, "df1", []Item{late}); !errors.Is(err, ErrClosed) {
+				t.Errorf("batch create after deletion: %v", err)
+			}
+			if items, _ := s.ListItems(ctx, "df1"); len(items) != 0 {
+				t.Errorf("items left %d", len(items))
+			}
+			// Another account is not fenced.
+			if err := s.CreateItem(ctx, "df2", late); err != nil {
+				t.Errorf("other account: %v", err)
+			}
+		})
+	}
+}
