@@ -2,10 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +30,49 @@ type localMFA struct {
 	hashes   map[string]string // user id -> Auth Hash
 	emails   map[string]string // user id -> email
 	disabled map[string]bool
+	secrets  map[string]string // user id -> base32 TOTP secret of the offline authenticator
 	inner    localPasswords
+}
+
+// ProveMFA stands in for Cognito's temporary password and TOTP challenge in 'forgot master
+// password' (TLP-038): the registered Auth Hash is replaced by a random one, then the code is
+// checked against the authenticator secret the offline login registered.
+func (m *localMFA) ProveMFA(_ context.Context, user, code string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	secret := m.secrets[user]
+	if secret == "" || m.disabled[user] {
+		return false, api.ErrNoMFADevice
+	}
+	temp := make([]byte, 32)
+	if _, err := rand.Read(temp); err != nil {
+		return false, err
+	}
+	m.hashes[user] = base64.RawURLEncoding.EncodeToString(temp)
+	return totpMatches(secret, code, time.Now()), nil
+}
+
+// totpMatches is RFC 6238 (SHA-1, 30 s, 6 digits) with one step of drift, like the portal's
+// offline login and Cognito.
+func totpMatches(secret, code string, now time.Time) bool {
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(secret))
+	if err != nil || len(code) != 6 {
+		return false
+	}
+	step := now.Unix() / 30
+	for _, counter := range []int64{step - 1, step, step + 1} {
+		var msg [8]byte
+		binary.BigEndian.PutUint64(msg[:], uint64(counter))
+		mac := hmac.New(sha1.New, key)
+		mac.Write(msg[:])
+		sum := mac.Sum(nil)
+		off := sum[len(sum)-1] & 15
+		value := (binary.BigEndian.Uint32(sum[off:off+4]) & 0x7fffffff) % 1_000_000
+		if fmt.Sprintf("%06d", value) == code {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *localMFA) CheckPassword(_ context.Context, user, authHash string) (bool, error) {
@@ -61,6 +111,7 @@ func (m *localMFA) DeleteUser(_ context.Context, user string) error {
 	delete(m.hashes, user)
 	delete(m.emails, user)
 	delete(m.disabled, user)
+	delete(m.secrets, user)
 	return nil
 }
 
@@ -103,8 +154,8 @@ func addMFAReset(h *api.Handler, origin string) {
 	if d, err := time.ParseDuration(os.Getenv("TLPASS_RESET_WAIT")); err == nil && d > 0 {
 		wait = d
 	}
-	mfa := &localMFA{hashes: map[string]string{}, emails: map[string]string{}, disabled: map[string]bool{}}
-	h.MFA, h.Passwords, h.PortalURL, h.Users = mfa, mfa, origin, mfa
+	mfa := &localMFA{hashes: map[string]string{}, emails: map[string]string{}, disabled: map[string]bool{}, secrets: map[string]string{}}
+	h.MFA, h.Passwords, h.PortalURL, h.Users, h.Recovery = mfa, mfa, origin, mfa, mfa
 	h.Resets = &reset.Pending{Store: h.Store, Now: h.Now, Wait: wait,
 		Timers: &localTimers{h: h, timers: map[string]*time.Timer{}}}
 
@@ -118,7 +169,8 @@ func addMFAReset(h *api.Handler, origin string) {
 		}
 		return true
 	}
-	// POST /local/register {email, authHash}: the offline sign-up's Cognito password.
+	// POST /local/register {email, authHash, secret?}: the offline sign-up's Cognito password, and the
+	// authenticator secret once a TOTP setup is done.
 	http.HandleFunc("/local/register", func(w http.ResponseWriter, r *http.Request) {
 		if !cors(w, r) {
 			return
@@ -126,6 +178,8 @@ func addMFAReset(h *api.Handler, origin string) {
 		var body struct {
 			Email    string `json:"email"`
 			AuthHash string `json:"authHash"`
+			// Secret is the authenticator secret, sent once a TOTP setup is done (TLP-038).
+			Secret string `json:"secret,omitempty"`
 		}
 		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || body.Email == "" || body.AuthHash == "" {
 			http.Error(w, "bad request", http.StatusBadRequest)
@@ -134,6 +188,9 @@ func addMFAReset(h *api.Handler, origin string) {
 		user := localUser(body.Email)
 		mfa.mu.Lock()
 		mfa.hashes[user], mfa.emails[user] = body.AuthHash, body.Email
+		if body.Secret != "" {
+			mfa.secrets[user] = body.Secret
+		}
 		mfa.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})

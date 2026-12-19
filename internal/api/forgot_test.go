@@ -1,0 +1,309 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/psi-project-007/tlpass-api/internal/store"
+)
+
+// TPASS-221, TPASS-222, TPASS-223 tests (TLP-038 forgot master password). Fake data only.
+
+const rightTOTP = "246810"
+
+// fakeRecoveryAdmin accepts rightTOTP and counts the temporary passwords it set.
+type fakeRecoveryAdmin struct {
+	temps int
+	noMFA bool
+}
+
+func (f *fakeRecoveryAdmin) ProveMFA(_ context.Context, _, code string) (bool, error) {
+	if f.noMFA {
+		return false, ErrNoMFADevice
+	}
+	f.temps++
+	return code == rightTOTP, nil
+}
+
+// recoveryHandler is mfaHandler (userA, recovery key rightKey, two sessions) with the recovery
+// paths on and a clock the test can move.
+func recoveryHandler(t *testing.T) (*Handler, *fakeRecoveryAdmin, *fakeCognito, *time.Time) {
+	t.Helper()
+	h, _, _ := mfaHandler(t)
+	now := fixedNow
+	h.Now = func() time.Time { return now }
+	admin, cognito := &fakeRecoveryAdmin{}, &fakeCognito{}
+	h.Recovery, h.Passwords = admin, cognito
+	return h, admin, cognito, &now
+}
+
+func jsonBody(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// startRecovery asks for a code and reads it from the test inbox.
+func startRecovery(t *testing.T, h *Handler) string {
+	t.Helper()
+	if s, _ := call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": mfaEmail}), nil, nil); s != http.StatusAccepted {
+		t.Fatalf("start: %d", s)
+	}
+	code, err := h.Store.GetTestCode(context.Background(), mfaEmail, h.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
+func verifyRecovery(t *testing.T, h *Handler, code, key string) (int, map[string]any) {
+	t.Helper()
+	return call(t, h, "POST /recovery/verify", jsonBody(map[string]string{"email": mfaEmail, "code": code, "verifier": key}), nil, nil)
+}
+
+func recoveryMFA(t *testing.T, h *Handler, token, code string) (int, map[string]any) {
+	t.Helper()
+	return call(t, h, "POST /recovery/mfa", jsonBody(map[string]string{"recoveryToken": token, "code": code}), nil, nil)
+}
+
+func completeRecovery(t *testing.T, h *Handler, token string) (int, map[string]any) {
+	t.Helper()
+	body := `{"recoveryToken":"` + token + `","kdf":` + kdfJSON + `,"masterSlot":"` + newSlot2 + `","authHash":"` + newHash + `"}`
+	return call(t, h, "POST /recovery/complete", body, nil, nil)
+}
+
+// noSlot fails if an answer holds slot data.
+func noSlot(t *testing.T, what string, body map[string]any) {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	if strings.Contains(string(b), "slot") || strings.Contains(string(b), oldSlot) {
+		t.Fatalf("%s reveals a slot: %s", what, b)
+	}
+}
+
+// TPASS-221 AC1: start always answers 202 and sends a code only to a set-up account, at most
+// one a minute.
+func TestRecoveryStart(t *testing.T) {
+	h, _, _, now := recoveryHandler(t)
+	for _, email := range []string{"nobody@example.test", mfaEmail} {
+		if s, _ := call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": email}), nil, nil); s != http.StatusAccepted {
+			t.Fatalf("%s: %d", email, s)
+		}
+	}
+	if _, err := h.Store.GetTestCode(context.Background(), "nobody@example.test", h.Now()); err == nil {
+		t.Fatal("an unknown email got a code")
+	}
+	first, err := h.Store.GetTestCode(context.Background(), mfaEmail, h.Now())
+	if err != nil || len(first) != 6 {
+		t.Fatalf("code %q %v", first, err)
+	}
+	r, _ := h.Store.GetRecovery(context.Background(), userA)
+	if r.CodeHash == first || r.CodeHash == "" {
+		t.Fatal("the code must be stored only as a hash")
+	}
+	call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": mfaEmail}), nil, nil)
+	if again, _ := h.Store.GetRecovery(context.Background(), userA); again.Version != r.Version {
+		t.Fatal("a second code within a minute")
+	}
+	*now = now.Add(time.Minute)
+	call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": mfaEmail}), nil, nil)
+	if again, _ := h.Store.GetRecovery(context.Background(), userA); again.Version == r.Version {
+		t.Fatal("no new code after a minute")
+	}
+	if s, _ := call(t, h, "POST /recovery/start", `{"email":"not-an-email"}`, nil, nil); s != http.StatusBadRequest {
+		t.Fatalf("bad email: %d", s)
+	}
+}
+
+// Story AC2, AC5-AC7, TPASS-223: email code, recovery key and MFA code are all needed, and
+// none alone reveals anything; only the MFA step returns the recovery slot. Completing stores
+// the new master slot and KDF, sets the new Auth Hash, asks for a new recovery key, ends every
+// session and sends the alert with its 'This wasn't me' link. The token works once.
+func TestRecoveryNeedsAllThreeProofs(t *testing.T) {
+	h, admin, cognito, _ := recoveryHandler(t)
+	code := startRecovery(t, h)
+	s, res := verifyRecovery(t, h, code, rightKey)
+	token, _ := res["recoveryToken"].(string)
+	if s != http.StatusOK || !strings.HasPrefix(token, userA+".") {
+		t.Fatalf("verify: %d %v", s, res)
+	}
+	noSlot(t, "verify", res)
+	if r, _ := h.Store.GetRecovery(context.Background(), userA); r.TokenHash == "" || strings.Contains(token, r.TokenHash) {
+		t.Fatal("the token must be stored only as a hash")
+	}
+	if s, _ := verifyRecovery(t, h, code, rightKey); s != http.StatusBadRequest {
+		t.Fatalf("a code works once: %d", s)
+	}
+
+	s, res = completeRecovery(t, h, token)
+	if s != http.StatusForbidden || res["error"] != "mfa_required" {
+		t.Fatalf("complete before MFA: %d %v", s, res)
+	}
+	s, res = recoveryMFA(t, h, token, "000000")
+	if s != http.StatusBadRequest || res["error"] != "invalid_mfa_code" {
+		t.Fatalf("wrong MFA code: %d %v", s, res)
+	}
+	noSlot(t, "wrong MFA code", res)
+	s, res = recoveryMFA(t, h, token, rightTOTP)
+	slots, _ := res["slots"].(map[string]any)
+	if s != http.StatusOK || slots["recovery"] != oldSlot || res["kdf"] == nil || slots["master"] != nil {
+		t.Fatalf("MFA: %d %v", s, res)
+	}
+	// An answer that was lost can be fetched again without a new Cognito sign-in.
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusOK || admin.temps != 2 {
+		t.Fatalf("MFA again: %d, temporary passwords %d", s, admin.temps)
+	}
+
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("complete: %d %v", s, res)
+	}
+	p, _ := h.Store.GetProfile(context.Background(), userA)
+	if p.Slots.Master != newSlot2 || p.Slots.Recovery != oldSlot || p.RecoveryConfirmedAt != "" {
+		t.Fatalf("profile %+v", p)
+	}
+	if len(cognito.set) != 1 || cognito.set[0] != newHash || sessionCount(t, h) != 0 {
+		t.Fatalf("passwords %v, sessions %d", cognito.set, sessionCount(t, h))
+	}
+	if n := mfaNotes(t, h); len(n) != 1 || n[0] != recoveryDoneSubject+" "+portalBase+"/settings/sessions" {
+		t.Fatalf("notes %v", n)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusForbidden || res["error"] != "invalid_token" {
+		t.Fatalf("token reused: %d %v", s, res)
+	}
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusForbidden {
+		t.Fatalf("MFA with a used token: %d", s)
+	}
+	kdf, _ := h.Store.GetPrelogin(context.Background(), store.EmailHash(mfaEmail))
+	if kdf != store.DefaultKDF {
+		t.Fatalf("prelogin %+v", kdf)
+	}
+	s, res = call(t, h, "GET /profile", "", nil, map[string]string{"sub": userA})
+	if s != http.StatusOK || res["recoveryKeyRequired"] != true {
+		t.Fatalf("profile after recovery: %d %v", s, res)
+	}
+}
+
+// TPASS-221: a wrong or unknown code reveals nothing; 5 wrong codes end it; codes expire.
+func TestRecoveryCodeChecks(t *testing.T) {
+	h, _, _, now := recoveryHandler(t)
+	if s, _ := verifyRecovery(t, h, "123456", rightKey); s != http.StatusBadRequest {
+		t.Fatalf("no code sent: %d", s)
+	}
+	code := startRecovery(t, h)
+	wrong := "000000"
+	if code == wrong {
+		wrong = "111111"
+	}
+	for i := 1; i <= 5; i++ {
+		s, res := verifyRecovery(t, h, wrong, rightKey)
+		want := http.StatusBadRequest
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if s != want {
+			t.Fatalf("wrong code %d: %d %v", i, s, res)
+		}
+		noSlot(t, "wrong code", res)
+	}
+	if s, _ := verifyRecovery(t, h, code, rightKey); s != http.StatusTooManyRequests {
+		t.Fatalf("right code after 5 wrong: %d", s)
+	}
+	*now = now.Add(2 * time.Minute)
+	code = startRecovery(t, h)
+	*now = now.Add(recoveryCodeTTL)
+	if s, _ := verifyRecovery(t, h, code, rightKey); s != http.StatusGone {
+		t.Fatalf("expired code: %d", s)
+	}
+}
+
+// Story AC3, AC8, TPASS-221 AC3: a wrong recovery key reveals nothing and keeps the code; the
+// 5th in a row blocks recovery for an hour with one email, even for the right key. The block
+// is shared with the lost MFA device path (TLP-008).
+func TestRecoveryWrongKeyBlocks(t *testing.T) {
+	h, _, _, now := recoveryHandler(t)
+	code := startRecovery(t, h)
+	for i := 1; i <= 5; i++ {
+		s, res := verifyRecovery(t, h, code, wrongKey)
+		want, errCode := http.StatusForbidden, "wrong_recovery_key"
+		if i == 5 {
+			want, errCode = http.StatusTooManyRequests, "recovery_blocked"
+		}
+		if s != want || res["error"] != errCode {
+			t.Fatalf("wrong key %d: %d %v", i, s, res)
+		}
+		noSlot(t, "wrong key", res)
+	}
+	if n := mfaNotes(t, h); len(n) != 1 || n[0] != recoveryBlockedSubj {
+		t.Fatalf("notes %v", n)
+	}
+	if s, res := verifyRecovery(t, h, code, rightKey); s != http.StatusTooManyRequests || res["error"] != "recovery_blocked" {
+		t.Fatalf("right key while blocked: %d %v", s, res)
+	}
+	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, rightKey), nil, nil); s != http.StatusTooManyRequests {
+		t.Fatalf("lost MFA path while blocked: %d", s)
+	}
+	*now = now.Add(time.Hour)
+	if s, res := verifyRecovery(t, h, code, rightKey); s != http.StatusGone {
+		t.Fatalf("the code ran out during the hour: %d %v", s, res)
+	}
+	code = startRecovery(t, h)
+	if s, res := verifyRecovery(t, h, code, rightKey); s != http.StatusOK {
+		t.Fatalf("after the hour: %d %v", s, res)
+	}
+}
+
+// TPASS-222: 5 wrong MFA codes end the token; a token runs out after 15 minutes; an account
+// without a TOTP device cannot go on.
+func TestRecoveryMFAChecks(t *testing.T) {
+	h, admin, _, now := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	for i := 1; i <= 5; i++ {
+		s, res := recoveryMFA(t, h, token, "000000")
+		if (i < 5 && s != http.StatusBadRequest) || (i == 5 && s != http.StatusTooManyRequests) {
+			t.Fatalf("wrong MFA %d: %d %v", i, s, res)
+		}
+	}
+	if s, res := recoveryMFA(t, h, token, rightTOTP); s != http.StatusTooManyRequests {
+		t.Fatalf("right code after 5 wrong: %d %v", s, res)
+	}
+	if s, _ := recoveryMFA(t, h, userA+".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", rightTOTP); s != http.StatusForbidden {
+		t.Fatalf("made-up token: %d", s)
+	}
+
+	*now = now.Add(time.Minute)
+	_, res = verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token = res["recoveryToken"].(string)
+	*now = now.Add(recoveryTokenTTL)
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusForbidden {
+		t.Fatalf("expired token: %d", s)
+	}
+
+	*now = now.Add(time.Minute)
+	_, res = verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	admin.noMFA = true
+	if s, res := recoveryMFA(t, h, res["recoveryToken"].(string), rightTOTP); s != http.StatusConflict || res["error"] != "no_mfa_device" {
+		t.Fatalf("no TOTP device: %d %v", s, res)
+	}
+}
+
+// A failure before the token is used up leaves it, so the same request finishes the job.
+func TestRecoveryCompleteCanBeRetried(t *testing.T) {
+	h, _, cognito, _ := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("Cognito down: %d", s)
+	}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d", s)
+	}
+	if len(cognito.set) != 2 || cognito.set[1] != newHash || sessionCount(t, h) != 0 {
+		t.Fatalf("passwords %v, sessions %d", cognito.set, sessionCount(t, h))
+	}
+}

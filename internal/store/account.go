@@ -110,6 +110,7 @@ func (m *Memory) DeleteAccountData(_ context.Context, userID, emailHash string) 
 	if emailHash != "" {
 		delete(m.prelogins, emailHash)
 	}
+	m.deleteMemRecovery(userID)
 	if all, ok := memDevices.Load(m); ok {
 		all.(interface{ Range(func(k, v any) bool) }).Range(func(k, _ any) bool {
 			if strings.HasPrefix(k.(string), userID+"/") {
