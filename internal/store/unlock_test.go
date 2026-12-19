@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-var ids int
+var attemptSeq int
 
-func nextID() string { ids++; return fmt.Sprintf("attempt-%d", ids) }
+func nextID() string { attemptSeq++; return fmt.Sprintf("attempt-%d", attemptSeq) }
 
 // TestWrongUnlockContract: lockout.wrongUnlock counts up on the profile, also on a profile
 // from before TLP-018 that has no lockout map, and resets to 0 (TPASS-174).

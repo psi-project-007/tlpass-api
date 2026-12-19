@@ -577,6 +577,66 @@ func (d *Dynamo) CreateItem(ctx context.Context, userID string, it Item) error {
 	return err
 }
 
+// batchAttempts bounds the retries of a throttled or conflicting import batch; batchBackoff is
+// the wait before retry n (1, 2, ...), growing because DynamoDB throttles a busy table.
+var (
+	batchAttempts = 5
+	batchBackoff  = func(n int) time.Duration { return time.Duration(50<<n) * time.Millisecond }
+)
+
+// CreateItems writes up to 25 new items in one TransactWriteItems call (TPASS-210), each Put
+// with attribute_not_exists(PK) like CreateItem, so an id that is already stored is never
+// overwritten, even by a delayed replay racing an edit. The call is all or nothing: ids whose
+// condition failed are reported in existing and the rest are written again; a throttled or
+// conflicting call is retried. On an error nothing from this call is stored, so saved is empty.
+func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (saved []Item, existing []string, err error) {
+	pending := items
+	for attempt := 0; len(pending) > 0; attempt++ {
+		if attempt == batchAttempts {
+			return nil, existing, errors.New("batch write: not written after retries")
+		}
+		if attempt > 0 {
+			time.Sleep(batchBackoff(attempt))
+		}
+		writes := make([]types.TransactWriteItem, len(pending))
+		for i, it := range pending {
+			av, err := itemRecord(userID, it)
+			if err != nil {
+				return nil, nil, err
+			}
+			writes[i] = types.TransactWriteItem{Put: &types.Put{
+				TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
+			}}
+		}
+		_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
+		if err == nil {
+			return pending, existing, nil
+		}
+		var tce *types.TransactionCanceledException
+		if !errors.As(err, &tce) {
+			var throttled *types.ProvisionedThroughputExceededException
+			if errors.As(err, &throttled) {
+				continue
+			}
+			return nil, existing, err
+		}
+		// Drop the ids that are already stored; anything else (a conflict or throttling) is retried.
+		var next []Item
+		for i, it := range pending {
+			if i < len(tce.CancellationReasons) && aws.ToString(tce.CancellationReasons[i].Code) == "ConditionalCheckFailed" {
+				existing = append(existing, it.ID)
+			} else {
+				next = append(next, it)
+			}
+		}
+		if len(next) < len(pending) {
+			attempt = -1 // only stored ids failed: write the rest at once
+		}
+		pending = next
+	}
+	return nil, existing, nil
+}
+
 func (d *Dynamo) UpdateItem(ctx context.Context, userID string, it Item) (Item, error) {
 	av, err := itemRecord(userID, it)
 	if err != nil {
