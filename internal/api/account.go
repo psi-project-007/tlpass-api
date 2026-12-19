@@ -25,7 +25,10 @@ type AccountAdmin interface {
 }
 
 // deleteAccount is DELETE /account (TLP-011, TPASS-158). It needs a sign-in with MFA in the
-// last 5 minutes (403 reauth_required). In order: any pending reset's timer is cancelled,
+// last 5 minutes (403 reauth_required), unless a deletion already started: its fence is the
+// proof that the user asked, and the asking session is kept until the end, so a retry after a
+// failure can finish the job however long the store was down. In order: the account is
+// fenced (no new sign-in, entry or reset timer), any pending reset's timer is cancelled,
 // every record but the sessions is deleted (items, profile, devices, the email's prelogin
 // record), the confirmation email is sent, the Cognito user is deleted, and last the
 // sessions, so the sign-in that asked can send the request again after any failure and
@@ -35,7 +38,13 @@ func (h *Handler) deleteAccount(ctx context.Context, req request, user string) r
 		return errorResponse(http.StatusNotImplemented, "not_configured")
 	}
 	if !h.recentSignIn(req) {
-		return errorResponse(http.StatusForbidden, "reauth_required")
+		closing, err := h.Store.AccountClosing(ctx, user)
+		if err != nil {
+			return internal(err)
+		}
+		if !closing {
+			return errorResponse(http.StatusForbidden, "reauth_required")
+		}
 	}
 	email := claim(req, "email")
 	if email == "" {
@@ -50,6 +59,11 @@ func (h *Handler) deleteAccount(ctx context.Context, req request, user string) r
 // finishDelete does the deletion; mine is the asking sign-in's session, which is deleted only
 // after every other session, so a failure part-way leaves it able to send the request again.
 func (h *Handler) finishDelete(ctx context.Context, user, email, mine string) error {
+	// The fence goes up before the profile is read: a reset that starts after it fails, and one
+	// stored before it is in the profile read here (its timer is checked again in reset.Start).
+	if err := h.Store.CloseAccount(ctx, user); err != nil {
+		return fmt.Errorf("account not fenced: %w", err)
+	}
 	p, err := h.Store.GetProfile(ctx, user)
 	switch {
 	case errors.Is(err, store.ErrNotFound): // no vault yet, or a retry after the data went
