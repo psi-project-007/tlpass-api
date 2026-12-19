@@ -126,7 +126,7 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
-			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1", nil); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("no profile: %v", err)
 			}
 			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
@@ -147,7 +147,7 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); err != nil {
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1", nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := s.GetProfile(ctx, "w2"); got.Lockout.WrongUnlock != 0 {
@@ -163,7 +163,7 @@ func TestEndWrongUnlocksContract(t *testing.T) {
 			if _, err := s.AddWrongUnlock(ctx, "w2", nextID(), nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.EndWrongUnlocks(ctx, "w2", "s1"); !errors.Is(err, ErrNotFound) {
+			if err := s.EndWrongUnlocks(ctx, "w2", "s1", nil); !errors.Is(err, ErrNotFound) {
 				t.Errorf("ended twice: %v", err)
 			}
 			if got, _ := s.GetProfile(ctx, "w2"); got.Lockout.WrongUnlock != 1 {
@@ -205,7 +205,7 @@ func TestClearWrongUnlocksFromContract(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range stores(t) {
 		t.Run(name, func(t *testing.T) {
-			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6, nil); err != nil {
 				t.Fatalf("no profile: %v", err)
 			}
 			if err := s.CreateSignup(ctx, "cw1", "cwe1", "2026-12-18T10:00:00Z", Verification{}); err != nil {
@@ -216,7 +216,7 @@ func TestClearWrongUnlocksFromContract(t *testing.T) {
 			if err := s.CreateProfile(ctx, "cw1", "cwe1", p); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6, nil); err != nil {
 				t.Fatalf("no lockout map: %v", err)
 			}
 			for i := 0; i < 2; i++ {
@@ -224,13 +224,13 @@ func TestClearWrongUnlocksFromContract(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := s.GetProfile(ctx, "cw1"); got.Lockout.WrongUnlock != 2 {
 				t.Fatalf("newer failures cleared: %d", got.Lockout.WrongUnlock)
 			}
-			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 2); err != nil {
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 2, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := s.GetProfile(ctx, "cw1"); got.Lockout.WrongUnlock != 0 || len(got.Lockout.WrongUnlockIDs) != 0 {
@@ -314,6 +314,110 @@ func TestStaleWrongUnlockIsNotCounted(t *testing.T) {
 			}
 			if got, _ := s.GetProfile(ctx, "w5"); got.Lockout.WrongUnlock != 1 || got.Lockout.LastReset != second {
 				t.Fatalf("after a resent older reset %+v", got.Lockout)
+			}
+		})
+	}
+}
+
+// Codex (api #19): a right password on a profile with no lockout map yet (a new vault) still
+// records its reset, so a failure naming it counts and one naming the empty generation before
+// it is stale.
+func TestFirstResetStartsAGeneration(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateSignup(ctx, "fg1", "fge1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateProfile(ctx, "fg1", "fge1", p); err != nil {
+				t.Fatal(err)
+			}
+			reset := nextID()
+			if err := s.ResetWrongUnlock(ctx, "fg1", reset, at); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "fg1"); got.Lockout.LastReset != reset || got.Slots != p.Slots {
+				t.Fatalf("lockout %+v", got.Lockout)
+			}
+			none := ""
+			if _, err := s.AddWrongUnlock(ctx, "fg1", nextID(), &none); !errors.Is(err, ErrStaleReset) {
+				t.Fatalf("failure from before the reset: %v", err)
+			}
+			if n, err := s.AddWrongUnlock(ctx, "fg1", nextID(), &reset); err != nil || n != 1 {
+				t.Fatalf("failure after the reset: %d %v", n, err)
+			}
+			// Sent again: applied before, the count stays.
+			if err := s.ResetWrongUnlock(ctx, "fg1", reset, at); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "fg1"); got.Lockout.WrongUnlock != 1 {
+				t.Fatalf("resent reset: %+v", got.Lockout)
+			}
+		})
+	}
+}
+
+// Codex (api #19): the 5th failure's logout resets only the generation it was counted in. A
+// right password in another session in between, and failures after it, stay counted; the
+// session still ends.
+func TestEndWrongUnlocksKeepsANewerGeneration(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateSignup(ctx, "eg1", "ege1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateProfile(ctx, "eg1", "ege1", p); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"a", "b"} {
+				if err := s.CreateSession(ctx, "eg1", Session{ID: id, CreatedAt: "2026-12-19T10:00:00Z"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := ""
+			for i := 0; i < 5; i++ {
+				if _, err := s.AddWrongUnlock(ctx, "eg1", nextID(), &old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Session a's 5th failure pauses here; b unlocks and fails 4 times.
+			reset := nextID()
+			if err := s.ResetWrongUnlock(ctx, "eg1", reset, at); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 4; i++ {
+				if _, err := s.AddWrongUnlock(ctx, "eg1", nextID(), &reset); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.EndWrongUnlocks(ctx, "eg1", "a", &old); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetSession(ctx, "eg1", "a"); !errors.Is(err, ErrNotFound) {
+				t.Errorf("session a: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "eg1"); got.Lockout.WrongUnlock != 4 || got.Lockout.LastReset != reset {
+				t.Errorf("newer failures erased: %+v", got.Lockout)
+			}
+			// A request that found a already ended clears nothing of the newer generation either.
+			if err := s.ClearWrongUnlocksFrom(ctx, "eg1", 4, &old); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "eg1"); got.Lockout.WrongUnlock != 4 {
+				t.Errorf("cleared from an old generation: %+v", got.Lockout)
+			}
+			if err := s.ClearWrongUnlocksFrom(ctx, "eg1", 4, &reset); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "eg1"); got.Lockout.WrongUnlock != 0 {
+				t.Errorf("same generation not cleared: %+v", got.Lockout)
 			}
 		})
 	}
