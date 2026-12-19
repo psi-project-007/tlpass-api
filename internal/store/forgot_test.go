@@ -117,3 +117,47 @@ func TestRecoveryRecordContract(t *testing.T) {
 		})
 	}
 }
+
+// Codex (api #25): replacing the recovery key deletes the recovery attempt in the same write,
+// unless a completion has claimed it (ErrExists, nothing changed).
+func TestReplaceRecoveryEndsTheAttempt(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateSignup(ctx, "rr1", "rre1", "2026-12-19T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-19T10:00:00Z"}
+			if err := s.CreateProfile(ctx, "rr1", "rre1", p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReplaceRecovery(ctx, "rr1", "r2", "h2"); err != nil {
+				t.Fatalf("no attempt: %v", err)
+			}
+			r := Recovery{EmailHash: "rre1", TokenHash: "t1", MFAProven: true, SentAt: "2026-12-19T10:00:00Z", TTL: 1}
+			if err := s.PutRecovery(ctx, "rr1", 0, r); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReplaceRecovery(ctx, "rr1", "r3", "h3"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetRecovery(ctx, "rr1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("attempt kept: %v", err)
+			}
+			r.CompletingHash = "payload"
+			if err := s.PutRecovery(ctx, "rr1", 0, r); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReplaceRecovery(ctx, "rr1", "r4", "h4"); !errors.Is(err, ErrExists) {
+				t.Fatalf("claimed completion: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "rr1"); got.Slots.Recovery != "r3" || got.RecoveryVerifierHash != "h3" {
+				t.Fatalf("changed anyway: %+v", got)
+			}
+			if _, err := s.GetRecovery(ctx, "rr1"); err != nil {
+				t.Fatalf("claimed attempt removed: %v", err)
+			}
+		})
+	}
+}
