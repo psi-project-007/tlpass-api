@@ -261,3 +261,43 @@ func TestRecoveryCompleteEndsTheReadyRecovery(t *testing.T) {
 		t.Fatalf("verify after completion still skips MFA: %v", res)
 	}
 }
+
+// failDeleteRecovery fails DeleteRecovery while fail is set.
+type failDeleteRecovery struct {
+	store.Store
+	fail *bool
+}
+
+func (f failDeleteRecovery) DeleteRecovery(ctx context.Context, user string, version int) error {
+	if *f.fail {
+		return errors.New("throttled")
+	}
+	return f.Store.DeleteRecovery(ctx, user, version)
+}
+
+// Using up the token is required: if it cannot be removed, the wait stops and the same token
+// can try again; once accepted, the token cannot start the wait a second time after a cancel.
+func TestRecoveryWaitUsesUpTheToken(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	fail := true
+	base := w.h.Store
+	w.h.Store = failDeleteRecovery{base, &fail}
+	if s, _ := requestWait(t, w.h, token); s != http.StatusInternalServerError {
+		t.Fatalf("token kept: %d", s)
+	}
+	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
+		t.Fatalf("wait left running: %+v %v", p.PendingReset, w.timers.set)
+	}
+	fail = false
+	if s, res := requestWait(t, w.h, token); s != http.StatusAccepted {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if s, _ := call(t, w.h, "DELETE /profile/pending-reset", "", nil, map[string]string{"sub": userA}); s != http.StatusOK {
+		t.Fatalf("cancel: %d", s)
+	}
+	if s, _ := requestWait(t, w.h, token); s != http.StatusForbidden {
+		t.Fatalf("used token started the wait again: %d", s)
+	}
+}

@@ -29,6 +29,10 @@ func (h *Handler) createSession(ctx context.Context, req request, user string) r
 		existing.ID = id
 		return jsonResponse(http.StatusOK, existing)
 	}
+	if errors.Is(err, store.ErrClosed) {
+		// The account is being deleted (TLP-011).
+		return errorResponse(http.StatusGone, "account_closed")
+	}
 	if err != nil {
 		return internal(err)
 	}

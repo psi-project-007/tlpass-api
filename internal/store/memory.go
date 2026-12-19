@@ -339,6 +339,9 @@ func (m *Memory) CreateSession(_ context.Context, userID string, s Session) erro
 	if _, ok := m.sessions[k]; ok {
 		return ErrExists
 	}
+	if m.signInsFenced(userID, time.Now()) {
+		return ErrClosed
+	}
 	m.sessions[k] = s
 	return nil
 }
