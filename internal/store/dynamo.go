@@ -253,8 +253,8 @@ func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) 
 // id, on condition the id is not there yet, so parallel calls each count and a resent report
 // does not. A profile from before TLP-018 has no lockout map, and DynamoDB refuses a nested
 // path under a missing map, so the first call creates the map and tries again.
-func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID, attempt string) (int, error) {
-	n, err := d.addWrongUnlock(ctx, userID, attempt)
+func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error) {
+	n, err := d.addWrongUnlock(ctx, userID, attempt, since)
 	if isValidation(err) {
 		_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 			TableName:           &d.Table,
@@ -268,38 +268,54 @@ func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID, attempt string) (in
 		if err != nil && !isConditionFailed(err) {
 			return 0, err
 		}
-		n, err = d.addWrongUnlock(ctx, userID, attempt)
+		n, err = d.addWrongUnlock(ctx, userID, attempt, since)
 	}
 	return n, err
 }
 
-func (d *Dynamo) addWrongUnlock(ctx context.Context, userID, attempt string) (int, error) {
+func (d *Dynamo) addWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error) {
 	id := &types.AttributeValueMemberS{Value: attempt}
+	cond := "attribute_exists(slots.master) AND NOT contains(lockout.wrongUnlockIds, :id)"
+	vals := map[string]types.AttributeValue{
+		":zero": &types.AttributeValueMemberN{Value: "0"},
+		":one":  &types.AttributeValueMemberN{Value: "1"},
+		":none": &types.AttributeValueMemberL{Value: []types.AttributeValue{}},
+		":ids":  &types.AttributeValueMemberL{Value: []types.AttributeValue{id}},
+		":id":   id,
+	}
+	switch {
+	case since == nil:
+	case *since == "":
+		cond += " AND attribute_not_exists(lockout.lastReset)"
+	default:
+		cond += " AND lockout.lastReset = :since"
+		vals[":since"] = &types.AttributeValueMemberS{Value: *since}
+	}
 	res, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName: &d.Table,
 		Key:       key(userPK(userID), profileSK),
 		UpdateExpression: aws.String("SET lockout.wrongUnlock = if_not_exists(lockout.wrongUnlock, :zero) + :one, " +
 			"lockout.wrongUnlockIds = list_append(if_not_exists(lockout.wrongUnlockIds, :none), :ids)"),
-		ConditionExpression: aws.String("attribute_exists(slots.master) AND NOT contains(lockout.wrongUnlockIds, :id)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":zero": &types.AttributeValueMemberN{Value: "0"},
-			":one":  &types.AttributeValueMemberN{Value: "1"},
-			":none": &types.AttributeValueMemberL{Value: []types.AttributeValue{}},
-			":ids":  &types.AttributeValueMemberL{Value: []types.AttributeValue{id}},
-			":id":   id,
-		},
-		ReturnValues: types.ReturnValueUpdatedNew,
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeValues: vals,
+		ReturnValues:              types.ReturnValueUpdatedNew,
 	})
 	if isConditionFailed(err) {
-		// No vault, or this attempt was counted already: answer with the count as it is.
+		// No vault, this attempt was counted already, or it names an older reset: answer with
+		// the count as it is.
 		var p Profile
 		if gerr := d.get(ctx, userPK(userID), profileSK, &p); gerr != nil && !errors.Is(gerr, ErrNotFound) {
 			return 0, gerr
 		}
-		if p.Slots.Master == "" || !slices.Contains(p.Lockout.WrongUnlockIDs, attempt) {
+		switch {
+		case p.Slots.Master == "":
 			return 0, ErrNotFound
+		case slices.Contains(p.Lockout.WrongUnlockIDs, attempt):
+			return p.Lockout.WrongUnlock, nil
+		case since != nil && *since != p.Lockout.LastReset:
+			return p.Lockout.WrongUnlock, ErrStaleReset
 		}
-		return p.Lockout.WrongUnlock, nil
+		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, err
@@ -321,9 +337,9 @@ const UnlockResetTTL = 24 * time.Hour
 // index attributes and no ITEM# prefix, so entry lists and sync never see it.
 const unlockResetPrefix = "UNLOCKRESET#"
 
-// ResetWrongUnlock puts the reset's record and sets lockout.wrongUnlock to 0 in one
-// transaction; a record that is already there means this reset was applied before, and
-// nothing changes. Other lockout counters stay.
+// ResetWrongUnlock puts the reset's record, sets lockout.wrongUnlock to 0 and lockout.lastReset
+// to the reset in one transaction; a record that is already there means this reset was
+// applied before, and nothing changes. Other lockout counters stay.
 func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
 	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
 	if err != nil {
@@ -338,11 +354,13 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 		TransactItems: []types.TransactWriteItem{
 			{Put: marker},
 			{Update: &types.Update{
-				TableName:                 &d.Table,
-				Key:                       key(userPK(userID), profileSK),
-				UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
-				ConditionExpression:       aws.String("attribute_exists(lockout)"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+				TableName:           &d.Table,
+				Key:                 key(userPK(userID), profileSK),
+				UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero, lockout.lastReset = :reset REMOVE lockout.wrongUnlockIds"),
+				ConditionExpression: aws.String("attribute_exists(lockout)"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{
+					":zero": &types.AttributeValueMemberN{Value: "0"}, ":reset": &types.AttributeValueMemberS{Value: reset},
+				},
 			}},
 		},
 	})
