@@ -387,3 +387,27 @@ func TestRecoveryWaitCancelRefusedWhileTheTimerFires(t *testing.T) {
 		t.Fatalf("reset not ready after the timer: %+v", p.PendingReset)
 	}
 }
+
+// Codex (api #26): a wait whose token a recovery completion used up after the wait checked it
+// is refused (403 invalid_token) and its reset and timer are rolled back, so no timer turns
+// MFA off and ends sessions after the recovery is complete. Fake data.
+func TestRecoveryWaitRefusedAfterACompletionUsedItsToken(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	if s, res := recoveryMFA(t, w.h, token, rightTOTP); s != http.StatusOK {
+		t.Fatalf("mfa: %d %v", s, res)
+	}
+	base := w.h.Store
+	var done int
+	w.h.Store = &profileHookStore{Store: base, after: func() { done, _ = completeRecovery(t, w.h, token) }}
+	if s, res := requestWait(t, w.h, token); s != http.StatusForbidden || res["error"] != "invalid_token" {
+		t.Fatalf("wait on a used token: %d %v", s, res)
+	}
+	if done != http.StatusNoContent {
+		t.Fatalf("completion: %d", done)
+	}
+	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
+		t.Fatalf("wait left running: %+v %v", p.PendingReset, w.timers.set)
+	}
+}
