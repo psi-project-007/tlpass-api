@@ -178,17 +178,22 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, at ti
 	return nil
 }
 
-func (m *Memory) ClearWrongUnlocksFrom(_ context.Context, userID string, seen int) error {
+// sameGeneration: gen is nil (not checked) or the profile's last reset.
+func sameGeneration(p Profile, gen *string) bool {
+	return gen == nil || *gen == p.Lockout.LastReset
+}
+
+func (m *Memory) ClearWrongUnlocksFrom(_ context.Context, userID string, seen int, gen *string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p, ok := m.profiles[userID]; ok && p.Lockout.WrongUnlock >= seen {
+	if p, ok := m.profiles[userID]; ok && p.Lockout.WrongUnlock >= seen && sameGeneration(p, gen) {
 		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
 		m.profiles[userID] = p
 	}
 	return nil
 }
 
-func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) error {
+func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string, gen *string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
@@ -196,8 +201,10 @@ func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) er
 	if !ok || !live {
 		return ErrNotFound
 	}
-	p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
-	m.profiles[userID] = p
+	if sameGeneration(p, gen) {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		m.profiles[userID] = p
+	}
 	delete(m.sessions, userID+"/"+sessionID)
 	return nil
 }
