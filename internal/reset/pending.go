@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -123,16 +124,15 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Cancel removes the pending reset, then its timer. ErrNotFound when that reset is no longer
-// pending (completed or cancelled). A timer left behind finds no record and does nothing.
+// Cancel removes the reset's timer, then the pending reset (TPASS-150 AC3). The timer goes
+// first: if deleting it fails, the error is returned and the reset stays pending, so the same
+// cancel can be sent again. ErrNotFound when that reset is no longer pending (completed or
+// cancelled); a timer already gone is not an error.
 func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingReset) error {
-	if err := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); err != nil {
-		return err
-	}
 	if err := p.Timers.Delete(ctx, r.ScheduleName); err != nil {
-		slog.ErrorContext(ctx, "reset timer not deleted", "error", err)
+		return fmt.Errorf("reset timer not deleted: %w", err)
 	}
-	return nil
+	return p.Store.ClearPendingReset(ctx, userID, r.ScheduleName)
 }
 
 // Claim takes a fired reset for completion: true only if the profile still holds the pending
@@ -140,7 +140,9 @@ func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingRese
 // first wins and a timer that fires twice completes once.
 func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool, error) {
 	prof, err := p.profile(ctx, f.UserID)
-	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type {
+	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type ||
+		prof.PendingReset.Ready {
+		// A ready reset already completed its wait: a redelivered timer event does nothing.
 		return store.PendingReset{}, false, err
 	}
 	r := *prof.PendingReset

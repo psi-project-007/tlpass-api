@@ -31,6 +31,8 @@ const (
 type fakeMFA struct {
 	disabled    int
 	failDisable bool
+	// failEmail makes the address lookup fail.
+	failEmail bool
 }
 
 func (f *fakeMFA) CheckPassword(_ context.Context, user, hash string) (bool, error) {
@@ -45,7 +47,12 @@ func (f *fakeMFA) DisableMFA(context.Context, string) error {
 	return nil
 }
 
-func (f *fakeMFA) Email(context.Context, string) (string, error) { return mfaEmail, nil }
+func (f *fakeMFA) Email(context.Context, string) (string, error) {
+	if f.failEmail {
+		return "", errors.New("cognito unavailable")
+	}
+	return mfaEmail, nil
+}
 
 // fakeTimers keeps the timers that are set.
 type fakeTimers struct {
@@ -53,6 +60,8 @@ type fakeTimers struct {
 	inputs  map[string][]byte
 	deleted []string
 	fail    bool
+	// deleteFail makes Delete fail, as an unavailable scheduler would.
+	deleteFail bool
 }
 
 func (f *fakeTimers) Create(_ context.Context, name string, at time.Time, input []byte) error {
@@ -64,6 +73,9 @@ func (f *fakeTimers) Create(_ context.Context, name string, at time.Time, input 
 }
 
 func (f *fakeTimers) Delete(_ context.Context, name string) error {
+	if f.deleteFail {
+		return errors.New("scheduler unavailable")
+	}
 	delete(f.set, name)
 	f.deleted = append(f.deleted, name)
 	return nil
@@ -247,6 +259,16 @@ func TestMFAResetTimedAndCancelled(t *testing.T) {
 	if s, _ := call(t, h, "POST /reset/cancel", `{"token":"`+userA+`.wrong"}`, nil, nil); s != http.StatusNotFound {
 		t.Fatalf("wrong token: %d", s)
 	}
+	// TPASS-150 AC3: a timer that cannot be deleted fails the cancel and keeps the reset
+	// pending, so the same link works again.
+	timers.deleteFail = true
+	if s, _ := call(t, h, "POST /reset/cancel", `{"token":"`+token+`"}`, nil, nil); s != http.StatusInternalServerError {
+		t.Fatalf("cancel with the scheduler down: %d", s)
+	}
+	if p, _ := h.Store.GetProfile(context.Background(), userA); p.PendingReset == nil || len(timers.set) != 1 {
+		t.Fatalf("reset or timer lost: %+v %v", p.PendingReset, timers.set)
+	}
+	timers.deleteFail = false
 	if s, res := call(t, h, "POST /reset/cancel", `{"token":"`+token+`"}`, nil, nil); s != http.StatusOK || res["cancelled"] != "mfa" {
 		t.Fatalf("cancel: %d %v", s, res)
 	}

@@ -41,13 +41,15 @@ func (h *Handler) deleteAccount(ctx context.Context, req request, user string) r
 	if email == "" {
 		return errorResponse(http.StatusBadRequest, "no_email")
 	}
-	if err := h.finishDelete(ctx, user, email); err != nil {
+	if err := h.finishDelete(ctx, user, email, claim(req, "origin_jti")); err != nil {
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
 }
 
-func (h *Handler) finishDelete(ctx context.Context, user, email string) error {
+// finishDelete does the deletion; mine is the asking sign-in's session, which is deleted only
+// after every other session, so a failure part-way leaves it able to send the request again.
+func (h *Handler) finishDelete(ctx context.Context, user, email, mine string) error {
 	p, err := h.Store.GetProfile(ctx, user)
 	switch {
 	case errors.Is(err, store.ErrNotFound): // no vault yet, or a retry after the data went
@@ -70,13 +72,20 @@ func (h *Handler) finishDelete(ctx context.Context, user, email string) error {
 		return fmt.Errorf("cognito user not deleted: %w", err)
 	}
 	for try := 0; ; try++ {
-		err := h.deleteOtherSessions(ctx, user, "")
+		err := h.deleteOtherSessions(ctx, user, mine)
 		if err == nil {
-			return nil
+			break
 		}
 		if try == 2 {
 			slog.ErrorContext(ctx, "account deleted, sessions left", "error", err)
 			return fmt.Errorf("sessions not deleted: %w", err)
 		}
 	}
+	if mine == "" {
+		return nil
+	}
+	if err := h.Store.DeleteSession(ctx, user, mine); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("asking session not deleted: %w", err)
+	}
+	return nil
 }

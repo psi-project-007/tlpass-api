@@ -153,3 +153,67 @@ func TestReadyRecoveryExpires(t *testing.T) {
 		t.Fatalf("verify after 7 days: %v", res)
 	}
 }
+
+// A timer event delivered again after the reset is ready changes nothing: the ready reset
+// stays and no second notice goes out.
+func TestRedeliveredTimerKeepsTheReadyRecovery(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	requestWait(t, w.h, res["recoveryToken"].(string))
+	var name string
+	for n := range w.timers.set {
+		name = n
+	}
+	w.fire(t)
+	before, _ := w.h.Store.GetProfile(context.Background(), userA)
+	if err := w.h.CompleteReset(context.Background(), reset.Fired{UserID: userA, Type: reset.TypeRecovery, ScheduleName: name}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := w.h.Store.GetProfile(context.Background(), userA)
+	if !p.PendingReset.ReadyRecovery(w.h.Now()) || p.PendingReset.ReadyUntil != before.PendingReset.ReadyUntil || w.mfa.disabled != 1 {
+		t.Fatalf("after a redelivery: %+v, disabled %d", p.PendingReset, w.mfa.disabled)
+	}
+	if n := mfaNotes(t, w.h); len(n) != 2 {
+		t.Fatalf("notes %v", n)
+	}
+}
+
+// An expired ready recovery does not block a new request.
+func TestExpiredReadyRecoveryAllowsANewWait(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	requestWait(t, w.h, res["recoveryToken"].(string))
+	w.fire(t)
+	*w.now = w.now.Add(reset.ReadyFor + time.Minute)
+	_, res = provenToken(t, w.h)
+	s, res := requestWait(t, w.h, res["recoveryToken"].(string))
+	if s != http.StatusAccepted {
+		t.Fatalf("new wait after expiry: %d %v", s, res)
+	}
+	p, _ := w.h.Store.GetProfile(context.Background(), userA)
+	if p.PendingReset == nil || p.PendingReset.Ready {
+		t.Fatalf("pending %+v", p.PendingReset)
+	}
+	if _, ok := w.timers.set[p.PendingReset.ScheduleName]; !ok {
+		t.Fatalf("no timer for %s: %v", p.PendingReset.ScheduleName, w.timers.set)
+	}
+}
+
+// When the cancel-link email cannot go out, no reset is left running and the token still works.
+func TestRecoveryWaitWithoutEmailKeepsTheToken(t *testing.T) {
+	w := waitHandler(t)
+	_, res := provenToken(t, w.h)
+	token := res["recoveryToken"].(string)
+	w.mfa.failEmail = true
+	if s, _ := requestWait(t, w.h, token); s != http.StatusInternalServerError {
+		t.Fatalf("without email: %d", s)
+	}
+	p, _ := w.h.Store.GetProfile(context.Background(), userA)
+	if p.PendingReset != nil || len(w.timers.set) != 0 {
+		t.Fatalf("pending %+v, timers %v", p.PendingReset, w.timers.set)
+	}
+	w.mfa.failEmail = false
+	if s, res := requestWait(t, w.h, token); s != http.StatusAccepted {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+}
