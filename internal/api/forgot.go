@@ -376,53 +376,75 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	if res != nil {
 		return *res
 	}
-	// Every step from here can run again: a failure answers 500 and keeps the claimed token,
-	// so the same request finishes the job, sessions and email included.
+	// Every step from here can run again: a failure answers 500, gives the lease back and keeps
+	// the claimed token, so the same request finishes the job, sessions and email included.
 	// A master password change that is still running (its pending slot is under changeStale
 	// old) could write or roll back Cognito after this; the claim keeps the token, so the same
 	// request is sent again once that change has finished or gone stale.
+	fail := func(res response) response {
+		h.releaseCompletion(ctx, user, r)
+		return res
+	}
 	err := h.Store.SetRecoveredMaster(ctx, user, r.EmailHash, store.RecoveredMaster{
 		KDF: body.KDF, MasterSlot: body.MasterSlot, StaleBefore: h.Now().UTC().Add(-changeStale).Format(time.RFC3339Nano)})
 	if errors.Is(err, store.ErrExists) {
-		return errorResponse(http.StatusConflict, "change_in_progress")
+		return fail(errorResponse(http.StatusConflict, "change_in_progress"))
 	}
 	if err != nil {
-		return internal(err)
+		return fail(internal(err))
 	}
 	if err := h.Passwords.SetPassword(ctx, user, body.AuthHash); err != nil {
-		return internal(err)
+		return fail(internal(err))
 	}
 	if err := h.finishRecovery(ctx, user); err != nil {
-		return internal(err)
+		return fail(internal(err))
 	}
-	// A parallel request with the same payload may have used the token up first.
-	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil && !errors.Is(err, store.ErrConflict) {
-		return internal(err)
+	// This request holds the lease, so the record is still at the version it wrote.
+	if err := h.Store.DeleteRecovery(ctx, user, r.Version); err != nil {
+		return fail(internal(err))
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}
+}
+
+// completionLease bounds one /recovery/complete request's lease, like mfaClaimLease: longer
+// than the API Lambda's 10 second limit, so a lease outlives the request that holds it.
+const completionLease = mfaClaimLease
+
+// releaseCompletion gives the lease back after a failed completion, so a retry need not wait
+// for it to run out. The claim (CompletingHash) stays.
+func (h *Handler) releaseCompletion(ctx context.Context, user string, r store.Recovery) {
+	next := r
+	next.CompletingUntil = ""
+	if err := h.Store.PutRecovery(ctx, user, r.Version, next); err != nil {
+		slog.ErrorContext(ctx, "recovery completion lease not given back", "error", err)
+	}
 }
 
 // completionHold keeps a claimed recovery's token for retries of its completion.
 const completionHold = time.Hour
 
-// claimCompletion binds the token to the first completion payload (its hash), in one versioned
-// write, before anything changes. The same payload may go on (a retry, or a parallel copy of
-// it); a different one gets 409 recovery_in_progress, so the master slot and the Cognito
-// password always come from the same new password.
+// claimCompletion binds the token to the first completion payload (its hash) and takes the
+// completion lease, in one versioned write, before anything changes. Only that payload may
+// go on later (a retry); a different one gets 409 recovery_in_progress, so the master slot
+// and the Cognito password always come from the same new password. While another request
+// holds the lease, a copy of the same payload gets 409 recovery_in_progress too: one writer
+// at a time, so none can use the token up while another still writes.
 func (h *Handler) claimCompletion(ctx context.Context, token string, r store.Recovery, payload string) (store.Recovery, *response) {
 	user, _, _ := strings.Cut(token, ".")
 	for try := 0; try < 3; try++ {
+		now := h.Now().UTC()
+		next := r
 		if r.CompletingHash != "" {
-			if subtle.ConstantTimeCompare([]byte(r.CompletingHash), []byte(payload)) != 1 {
+			if subtle.ConstantTimeCompare([]byte(r.CompletingHash), []byte(payload)) != 1 || leaseLive(r.CompletingUntil, now) {
 				res := errorResponse(http.StatusConflict, "recovery_in_progress")
 				return r, &res
 			}
-			return r, nil
+		} else {
+			next.CompletingHash = payload
+			next.TokenExpiresAt = now.Add(completionHold).Format(time.RFC3339)
+			next.TTL = store.RecoveryTTL(now.Add(completionHold))
 		}
-		next := r
-		next.CompletingHash = payload
-		next.TokenExpiresAt = h.Now().UTC().Add(completionHold).Format(time.RFC3339)
-		next.TTL = store.RecoveryTTL(h.Now().UTC().Add(completionHold))
+		next.CompletingUntil = now.Add(completionLease).Format(time.RFC3339)
 		err := h.Store.PutRecovery(ctx, user, r.Version, next)
 		if err == nil {
 			next.Version = r.Version + 1
@@ -480,7 +502,10 @@ const mfaClaimLease = 30 * time.Second
 func completionClaimed(r store.Recovery, now time.Time) bool { return r.CompletionClaimed(now) }
 
 // mfaClaimLive: a /recovery/mfa request holds this record's MFA claim (mfaClaimLease) now.
-func mfaClaimLive(r store.Recovery, now time.Time) bool {
-	until, err := time.Parse(time.RFC3339, r.MFAClaimUntil)
-	return err == nil && now.Before(until)
+func mfaClaimLive(r store.Recovery, now time.Time) bool { return leaseLive(r.MFAClaimUntil, now) }
+
+// leaseLive: a lease that runs until this time (RFC 3339) has not run out yet.
+func leaseLive(until string, now time.Time) bool {
+	t, err := time.Parse(time.RFC3339, until)
+	return err == nil && now.Before(t)
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
@@ -22,8 +23,9 @@ type MasterStore interface {
 	// masterPendingSetAt = at. ErrExists while a recovery completion holds a claim
 	// (Recovery.CompletionClaimed), or while another change's pending slot was set after
 	// staleBefore; an older one (a change that stopped half-way) is replaced. ErrNotFound if
-	// the vault is not set up.
-	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error
+	// the vault is not set up. ErrConflict when the profile's KDF or master slot is no longer
+	// basis, the profile the caller checked the change against (a recovery completed between).
+	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error
 	// PromotePendingMaster moves the pending slot to slots.master, only if it is still slot
 	// (any pending slot when slot is ""); ErrNotFound otherwise.
 	PromotePendingMaster(ctx context.Context, userID, slot string) error
@@ -31,14 +33,26 @@ type MasterStore interface {
 	ClearPendingMaster(ctx context.Context, userID, slot string) error
 }
 
+// MasterBasis is the profile a master password change was checked against: the new slot is
+// wrapped for this KDF and replaces this master slot.
+type MasterBasis struct {
+	KDF    KDF
+	Master string
+}
+
+func (b MasterBasis) matches(p Profile) bool { return p.KDF == b.KDF && p.Slots.Master == b.Master }
+
 // ---- Memory ----
 
-func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefore string) error {
+func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
 	if !ok || p.Slots.Master == "" {
 		return ErrNotFound
+	}
+	if !basis.matches(p) {
+		return ErrConflict
 	}
 	if p.Slots.MasterPending != "" && p.MasterPendingSetAt >= staleBefore {
 		return ErrExists
@@ -94,16 +108,21 @@ func (d *Dynamo) updateProfile(ctx context.Context, userID, update, cond string,
 	return err
 }
 
-func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string) error {
+func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error {
 	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+	kdf, err := attributevalue.Marshal(basis.KDF)
+	if err != nil {
+		return err
+	}
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
 		{Update: &types.Update{
 			TableName:        &d.Table,
 			Key:              key(userPK(userID), profileSK),
 			UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at"),
-			ConditionExpression: aws.String("attribute_exists(slots.master) AND " +
+			ConditionExpression: aws.String("slots.master = :master AND kdf = :kdf AND " +
 				"(attribute_not_exists(slots.masterPending) OR attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
-			ExpressionAttributeValues:           map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore)},
+			ExpressionAttributeValues: map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore),
+				":master": str(basis.Master), ":kdf": kdf},
 			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 		}},
 		// A recovery completion that claimed its token writes the slot and the Cognito password
@@ -121,10 +140,17 @@ func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBe
 			return ErrExists
 		}
 		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
-			if _, ok := tce.CancellationReasons[0].Item["slots"]; ok {
-				return ErrExists
+			var cur Profile
+			if err := attributevalue.UnmarshalMap(tce.CancellationReasons[0].Item, &cur); err != nil {
+				return err
 			}
-			return ErrNotFound
+			switch {
+			case cur.Slots.Master == "":
+				return ErrNotFound
+			case !basis.matches(cur):
+				return ErrConflict
+			}
+			return ErrExists
 		}
 	}
 	return err
