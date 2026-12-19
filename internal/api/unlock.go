@@ -27,6 +27,11 @@ const (
 type unlockResult struct {
 	AttemptsLeft int  `json:"attemptsLeft"`
 	Ended        bool `json:"ended"`
+	// Stale: the report named a reset other than the last one applied, so it was not counted;
+	// Reset is that last one. A report from before that reset is dropped; otherwise the portal
+	// takes Reset as the reset it knows and sends the report again.
+	Stale bool    `json:"stale,omitempty"`
+	Reset *string `json:"reset,omitempty"`
 }
 
 // attemptID is the portal's id for one wrong master password: a UUID, or anything of 8 to 64
@@ -37,15 +42,27 @@ var attemptID = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
 // TLP-018). The count is on the profile, so reloading the page cannot reset it. The body names
 // the attempt, {"attempt": id}: a report sent again because its answer was lost is not counted
 // twice. The 5th in a row resets the count, deletes this sign-in's session record, so its
-// tokens (refreshed ones too) get 401 from then on, and emails the user.
+// tokens (refreshed ones too) get 401 from then on, and emails the user. The body may name
+// the last reset the portal knows, {"since": id or ""}: a report that a newer reset overtook
+// (a right password in another tab while it was on its way) is not counted (stale).
 func (h *Handler) unlockFailed(ctx context.Context, req request, user string) response {
 	var body struct {
-		Attempt string `json:"attempt"`
+		Attempt string  `json:"attempt"`
+		Since   *string `json:"since"`
 	}
-	if json.Unmarshal([]byte(req.Body), &body) != nil || !attemptID.MatchString(body.Attempt) {
+	if json.Unmarshal([]byte(req.Body), &body) != nil || !attemptID.MatchString(body.Attempt) ||
+		(body.Since != nil && *body.Since != "" && !attemptID.MatchString(*body.Since)) {
 		return errorResponse(http.StatusBadRequest, "invalid_attempt")
 	}
-	n, err := h.Store.AddWrongUnlock(ctx, user, body.Attempt)
+	n, err := h.Store.AddWrongUnlock(ctx, user, body.Attempt, body.Since)
+	if errors.Is(err, store.ErrStaleReset) {
+		p, perr := h.Store.GetProfile(ctx, user)
+		if perr != nil {
+			return internal(perr)
+		}
+		last := p.Lockout.LastReset
+		return jsonResponse(http.StatusOK, unlockResult{AttemptsLeft: max(MaxWrongUnlocks-p.Lockout.WrongUnlock, 0), Stale: true, Reset: &last})
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
 	}
