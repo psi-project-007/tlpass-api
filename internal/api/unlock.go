@@ -124,7 +124,12 @@ func (h *Handler) unlockSucceeded(ctx context.Context, req request, user string)
 	if json.Unmarshal([]byte(req.Body), &body) != nil || !attemptID.MatchString(body.Reset) {
 		return errorResponse(http.StatusBadRequest, "invalid_reset")
 	}
-	if err := h.Store.ResetWrongUnlock(ctx, user, body.Reset, h.Now()); err != nil {
+	err := h.Store.ResetWrongUnlock(ctx, user, body.Reset, h.Now())
+	if errors.Is(err, store.ErrClosed) {
+		// The account is being deleted (TLP-011).
+		return errorResponse(http.StatusGone, "account_closed")
+	}
+	if err != nil {
 		return internal(err)
 	}
 	return response{StatusCode: http.StatusNoContent, Headers: headers}

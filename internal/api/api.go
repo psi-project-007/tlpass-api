@@ -45,6 +45,8 @@ type Handler struct {
 	MFA       MFAAdmin
 	Resets    *reset.Pending
 	PortalURL string
+	// Users deletes the Cognito user of a deleted account (TLP-011).
+	Users AccountAdmin
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -96,6 +98,9 @@ var routes = map[string]route{
 
 	// TLP-008 pending reset banner.
 	"DELETE /profile/pending-reset": (*Handler).cancelPendingReset,
+
+	// TLP-011 delete my account.
+	"DELETE /account": (*Handler).deleteAccount,
 }
 
 // Handle is the Lambda entry point. Whatever a route returns, the response goes out with
