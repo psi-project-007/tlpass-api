@@ -237,6 +237,10 @@ func (h *Handler) cancelReset(ctx context.Context, user string, r store.PendingR
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, gone)
 	}
+	if errors.Is(err, store.ErrFiring) {
+		// The wait is over and the timer is turning MFA off now (TLP-039).
+		return errorResponse(http.StatusConflict, "reset_completing")
+	}
 	if err != nil {
 		return internal(err)
 	}

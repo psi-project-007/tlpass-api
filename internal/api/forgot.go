@@ -410,7 +410,7 @@ func (h *Handler) recoveryComplete(ctx context.Context, req request) response {
 	// /recovery/verify skip MFA, so its removal is a required step: a failure answers 500 and
 	// the same request runs again.
 	if res := h.endRecoveryReset(ctx, user); res != nil {
-		return *res
+		return fail(*res)
 	}
 	if err := h.finishRecovery(ctx, user); err != nil {
 		return fail(internal(err))
@@ -524,7 +524,9 @@ func (h *Handler) endRecoveryReset(ctx context.Context, user string) *response {
 	if r == nil || r.Type != reset.TypeRecovery {
 		return nil
 	}
-	if r.Ready || h.Resets == nil {
+	// A firing reset is removed too: its ready step then finds it gone (the completion has
+	// already replaced what that reset was waiting to let in).
+	if r.Ready || r.Firing || h.Resets == nil {
 		err = h.Store.ClearPendingReset(ctx, user, r.ScheduleName)
 	} else {
 		err = h.Resets.Cancel(ctx, user, *r)

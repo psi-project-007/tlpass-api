@@ -141,12 +141,16 @@ func hashToken(token string) string {
 // Cancel removes the reset's timer, then the pending reset (TPASS-150 AC3). The timer goes
 // first: if deleting it fails, the error is returned and the reset stays pending, so the same
 // cancel can be sent again. ErrNotFound when that reset is no longer pending (completed or
-// cancelled); a timer already gone is not an error.
+// cancelled); a timer already gone is not an error. store.ErrFiring when the timer has fired
+// and its steps are running: too late to cancel.
 func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingReset) error {
+	if r.Firing {
+		return store.ErrFiring
+	}
 	if err := p.Timers.Delete(ctx, r.ScheduleName); err != nil {
 		return fmt.Errorf("reset timer not deleted: %w", err)
 	}
-	return p.Store.ClearPendingReset(ctx, userID, r.ScheduleName)
+	return p.Store.CancelPendingReset(ctx, userID, r.ScheduleName)
 }
 
 // Claim takes a fired reset for completion: true only if the profile still holds the pending

@@ -199,6 +199,10 @@ type Store interface {
 // ErrConflict means another device saved a newer version first (TLP-028).
 var ErrConflict = errors.New("version conflict")
 
+// ErrFiring: the pending reset's timer has fired and its steps are running; it can no longer
+// be cancelled.
+var ErrFiring = errors.New("reset firing")
+
 // EmailHash is the prelogin key: SHA-256 of the trimmed, lowercased email, hex encoded.
 func EmailHash(email string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))

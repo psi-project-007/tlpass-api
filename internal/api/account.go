@@ -70,7 +70,8 @@ func (h *Handler) finishDelete(ctx context.Context, user, email, mine string) er
 	case err != nil:
 		return err
 	case p.PendingReset != nil && h.Resets != nil:
-		if err := h.Resets.Cancel(ctx, user, *p.PendingReset); err != nil && !errors.Is(err, store.ErrNotFound) {
+		// A firing reset is not cancelled: its steps find the account gone.
+		if err := h.Resets.Cancel(ctx, user, *p.PendingReset); err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrFiring) {
 			return fmt.Errorf("pending reset not cancelled: %w", err)
 		}
 	}
