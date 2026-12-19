@@ -326,7 +326,9 @@ const unlockResetPrefix = "UNLOCKRESET#"
 
 // ResetWrongUnlock puts the reset's record and sets lockout.wrongUnlock to 0 in one
 // transaction; a record that is already there means this reset was applied before, and
-// nothing changes. Other lockout counters stay.
+// nothing changes. Other lockout counters stay. While the account is being deleted the
+// deletion's fence stops both writes (ErrClosed), so no marker appears after the deletion
+// listed the account's records (TLP-011).
 func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
 	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
 	if err != nil {
@@ -339,6 +341,7 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 	}
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
+			d.signInFenceCheck(userID, at),
 			{Put: marker},
 			{Update: &types.Update{
 				TableName:                 &d.Table,
@@ -354,15 +357,18 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 		return err
 	}
 	reasons := tce.CancellationReasons
-	if len(reasons) == 2 && aws.ToString(reasons[0].Code) == "ConditionalCheckFailed" {
-		return nil // applied before
+	failed := func(i int) bool {
+		return len(reasons) == 3 && aws.ToString(reasons[i].Code) == "ConditionalCheckFailed"
 	}
-	if len(reasons) == 2 && aws.ToString(reasons[1].Code) == "ConditionalCheckFailed" {
+	switch {
+	case failed(0):
+		return ErrClosed
+	case failed(1):
+		return nil // applied before
+	case failed(2):
 		// No count to clear (no profile, or one from before TLP-018): remember the reset only.
-		_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
-			TableName: marker.TableName, Item: marker.Item, ConditionExpression: marker.ConditionExpression,
-		})
-		if isConditionFailed(err) {
+		err = d.fencedWrite(ctx, d.signInFenceCheck(userID, at), marker)
+		if errors.Is(err, ErrExists) {
 			return nil
 		}
 	}

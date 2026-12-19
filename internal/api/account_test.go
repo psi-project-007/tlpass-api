@@ -225,3 +225,41 @@ func TestDeleteAccountLeavesNoResetTimer(t *testing.T) {
 		t.Errorf("timer set after the deletion: %v", timers.set)
 	}
 }
+
+// closingErrStore fails the deletion check that follows a reset's timer.
+type closingErrStore struct{ store.Store }
+
+func (closingErrStore) AccountClosing(context.Context, string) (bool, error) {
+	return false, errors.New("read failed")
+}
+
+func TestResetStartRollsBackWhenTheDeletionCheckFails(t *testing.T) {
+	h, _ := masterHandler(t)
+	ctx := context.Background()
+	timers := &fakeTimers{set: map[string]time.Time{}, inputs: map[string][]byte{}}
+	h.Resets = &reset.Pending{Store: closingErrStore{h.Store}, Timers: timers, Now: h.Now, Wait: time.Hour}
+	if _, _, err := h.Resets.Start(ctx, userA, reset.TypeMFA); err == nil {
+		t.Fatal("reset started without the deletion check")
+	}
+	if len(timers.set) != 0 {
+		t.Errorf("timer left: %v", timers.set)
+	}
+	if p, _ := h.Store.GetProfile(ctx, userA); p.PendingReset != nil {
+		t.Errorf("pending reset left without a timer: %+v", p.PendingReset)
+	}
+	// A retry is not refused as reset_pending.
+	h.Resets.Store = h.Store
+	if _, _, err := h.Resets.Start(ctx, userA, reset.TypeMFA); err != nil {
+		t.Errorf("retry: %v", err)
+	}
+}
+
+func TestUnlockResetRefusedWhileTheAccountIsDeleted(t *testing.T) {
+	h, _ := masterHandler(t)
+	if err := h.Store.CloseAccount(context.Background(), userA); err != nil {
+		t.Fatal(err)
+	}
+	if s, res := call(t, h, "POST /unlock/succeeded", `{"reset":"r-0123456789abcdef"}`, nil, masterClaims(0)); s != http.StatusGone {
+		t.Errorf("reset during the deletion: %d %v", s, res)
+	}
+}
