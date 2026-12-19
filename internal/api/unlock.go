@@ -57,12 +57,12 @@ func (h *Handler) unlockFailed(ctx context.Context, req request, user string) re
 	}
 	// The reset and the session delete are one transaction: a failure leaves the count at
 	// 5, so the next wrong password tries again to end the session. Only the request that
-	// actually ends the session sends the notice; one that finds it already ended (two wrong
-	// passwords at once) just resets the count.
+	// actually ends the session sends the notice. One that finds it already ended (two wrong
+	// passwords at once) clears the count only while it is still at least the count it saw:
+	// failures other sessions added after the first request's reset stay counted.
 	err = h.Store.EndWrongUnlocks(ctx, user, claim(req, "origin_jti"))
 	if errors.Is(err, store.ErrNotFound) {
-		// Named by the attempt, so this reset too is applied once.
-		if err := h.Store.ResetWrongUnlock(ctx, user, "ended-"+body.Attempt, h.Now()); err != nil {
+		if err := h.Store.ClearWrongUnlocksFrom(ctx, user, n); err != nil {
 			return internal(err)
 		}
 		return jsonResponse(http.StatusOK, unlockResult{Ended: true})

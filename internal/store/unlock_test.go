@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-var ids int
+var attemptSeq int
 
-func nextID() string { ids++; return fmt.Sprintf("attempt-%d", ids) }
+func nextID() string { attemptSeq++; return fmt.Sprintf("attempt-%d", attemptSeq) }
 
 // TestWrongUnlockContract: lockout.wrongUnlock counts up on the profile, also on a profile
 // from before TLP-018 that has no lockout map, and resets to 0 (TPASS-174).
@@ -193,6 +193,76 @@ func TestTestNotesContract(t *testing.T) {
 			}
 			if n, _ := s.GetTestNotes(ctx, "tn@example.test", at.Add(TestMailTTL+30*time.Second)); len(n) != 1 || n[0] != "second" {
 				t.Fatalf("after a day: %v", n)
+			}
+		})
+	}
+}
+
+// Codex (api #19): a request that saw count n and found its session already ended clears the
+// count only while it is still at least n, so failures other sessions added after the first
+// request's reset stay counted. No profile or no lockout map is not an error.
+func TestClearWrongUnlocksFromContract(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+				t.Fatalf("no profile: %v", err)
+			}
+			if err := s.CreateSignup(ctx, "cw1", "cwe1", "2026-12-18T10:00:00Z", Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			p := Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"}, RecoveryVerifierHash: "h",
+				Settings: DefaultSettings, CreatedAt: "2026-12-18T10:00:00Z"}
+			if err := s.CreateProfile(ctx, "cw1", "cwe1", p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+				t.Fatalf("no lockout map: %v", err)
+			}
+			for i := 0; i < 2; i++ {
+				if _, err := s.AddWrongUnlock(ctx, "cw1", nextID()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 6); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "cw1"); got.Lockout.WrongUnlock != 2 {
+				t.Fatalf("newer failures cleared: %d", got.Lockout.WrongUnlock)
+			}
+			if err := s.ClearWrongUnlocksFrom(ctx, "cw1", 2); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "cw1"); got.Lockout.WrongUnlock != 0 || len(got.Lockout.WrongUnlockIDs) != 0 {
+				t.Fatalf("not cleared: %+v", got.Lockout)
+			}
+		})
+	}
+}
+
+// Codex (api #19): more notices than one page, including expired ones, still return every
+// unexpired notice, newest included.
+func TestTestNotesPages(t *testing.T) {
+	ctx := context.Background()
+	testNotePage = 7
+	defer func() { testNotePage = 0 }()
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				if err := s.PutTestNote(ctx, "pages@example.test", fmt.Sprintf("old %d", i), at.Add(time.Duration(i)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			later := at.Add(TestMailTTL + time.Hour)
+			for i := 0; i < 60; i++ {
+				if err := s.PutTestNote(ctx, "pages@example.test", fmt.Sprintf("new %d", i), later.Add(time.Duration(i)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, err := s.GetTestNotes(ctx, "pages@example.test", later.Add(2*time.Minute))
+			if err != nil || len(n) != 60 || n[0] != "new 0" || n[59] != "new 59" {
+				t.Fatalf("%d notes, first %q, last %q: %v", len(n), n[0], n[len(n)-1], err)
 			}
 		})
 	}

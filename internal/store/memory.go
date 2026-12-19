@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -168,6 +169,16 @@ func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ tim
 	return nil
 }
 
+func (m *Memory) ClearWrongUnlocksFrom(_ context.Context, userID string, seen int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.profiles[userID]; ok && p.Lockout.WrongUnlock >= seen {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
 func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -273,6 +284,20 @@ func (m *Memory) CreateItem(_ context.Context, userID string, it Item) error {
 	}
 	m.items[userID][it.ID] = it
 	return nil
+}
+
+func (m *Memory) CreateItems(ctx context.Context, userID string, items []Item) (saved []Item, existing []string, err error) {
+	for _, it := range items {
+		switch err := m.CreateItem(ctx, userID, it); {
+		case errors.Is(err, ErrExists):
+			existing = append(existing, it.ID)
+		case err != nil:
+			return saved, existing, err
+		default:
+			saved = append(saved, it)
+		}
+	}
+	return saved, existing, nil
 }
 
 func (m *Memory) UpdateItem(_ context.Context, userID string, it Item) (Item, error) {
