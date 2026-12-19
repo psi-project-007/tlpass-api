@@ -50,8 +50,10 @@ func main() {
 			TargetARN: os.Getenv("RESET_TARGET_ARN"),
 			RoleARN:   os.Getenv("RESET_ROLE_ARN"),
 		}}
-		h.PortalURL = os.Getenv("PORTAL_URL")
 	}
+	// Links in emails (reset cancel, new device, recovery) point at the portal whatever else
+	// is configured.
+	h.PortalURL = os.Getenv("PORTAL_URL")
 	// Invoke takes API Gateway requests and the reset timers' events.
 	lambda.Start(h.Invoke)
 }
