@@ -89,6 +89,11 @@ func (h *Handler) sendRecoveryCode(ctx context.Context, email string) error {
 	if sent, err := time.Parse(time.RFC3339, prev.SentAt); err == nil && now.Sub(sent) < recoveryResendGap {
 		return nil
 	}
+	if completionClaimed(prev, now) {
+		// A completion already changed the master slot or password and keeps its token to
+		// finish; a new code must not replace it (the retry would then fail half done).
+		return nil
+	}
 	code, err := verify.NewCode()
 	if err != nil {
 		return err
@@ -265,22 +270,39 @@ func (h *Handler) recoveryMFA(ctx context.Context, req request) response {
 		if r.MFAAttempts >= maxRecoveryTries {
 			return errorResponse(http.StatusTooManyRequests, "mfa_locked")
 		}
+		// ProveMFA gives Cognito a temporary password, which a later step cannot undo. So one
+		// request at a time claims the attempt first (counted up front, with a short lease): a
+		// parallel or delayed one is refused before it touches Cognito, and none can run once
+		// MFA is proven and completion may have set the real password.
+		now := h.Now().UTC()
+		if until, err := time.Parse(time.RFC3339, r.MFAClaimUntil); err == nil && now.Before(until) {
+			return errorResponse(http.StatusConflict, "mfa_in_progress")
+		}
+		claimed := r
+		claimed.MFAAttempts++
+		claimed.MFAClaimUntil = now.Add(mfaClaimLease).Format(time.RFC3339)
+		if err := h.Store.PutRecovery(ctx, user, r.Version, claimed); errors.Is(err, store.ErrConflict) {
+			return errorResponse(http.StatusConflict, "mfa_in_progress")
+		} else if err != nil {
+			return internal(err)
+		}
+		claimed.Version = r.Version + 1
 		ok, err := h.Recovery.ProveMFA(ctx, user, body.Code)
+		next := claimed
+		next.MFAClaimUntil = ""
+		if ok || err != nil {
+			next.MFAAttempts = r.MFAAttempts // only a wrong code counts
+		}
+		next.MFAProven = ok && err == nil
+		if perr := h.Store.PutRecovery(ctx, user, claimed.Version, next); errors.Is(perr, store.ErrConflict) {
+			return errorResponse(http.StatusForbidden, "invalid_token")
+		} else if perr != nil {
+			return internal(perr)
+		}
 		if errors.Is(err, ErrNoMFADevice) {
 			return errorResponse(http.StatusConflict, "no_mfa_device")
 		}
 		if err != nil {
-			return internal(err)
-		}
-		next := r
-		if ok {
-			next.MFAProven = true
-		} else {
-			next.MFAAttempts++
-		}
-		if err := h.Store.PutRecovery(ctx, user, r.Version, next); errors.Is(err, store.ErrConflict) {
-			return errorResponse(http.StatusForbidden, "invalid_token")
-		} else if err != nil {
 			return internal(err)
 		}
 		if !ok {
@@ -452,4 +474,18 @@ func (h *Handler) endRecoveryReset(ctx context.Context, user string) *response {
 		return &res
 	}
 	return nil
+}
+
+// mfaClaimLease bounds one /recovery/mfa request's claim: longer than the API Lambda's 10
+// second limit, so a claim outlives the request that holds it.
+const mfaClaimLease = 30 * time.Second
+
+// completionClaimed: a /recovery/complete has claimed this record's token (CompletingHash) and
+// the token is still valid, so the completion can still be retried.
+func completionClaimed(r store.Recovery, now time.Time) bool {
+	if r.CompletingHash == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, r.TokenExpiresAt)
+	return err == nil && now.Before(exp)
 }

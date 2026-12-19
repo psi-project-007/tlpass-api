@@ -149,3 +149,19 @@ func TestDeleteAccountKeepsTheAskingSessionUntilLast(t *testing.T) {
 		t.Errorf("after retry: %v, %d sessions", users.deleted, len(liveSessions(t, h)))
 	}
 }
+
+// A sign-in registered while the deletion runs (POST /sessions in flight) is refused, so no
+// session or device record is left behind. Fake data.
+func TestDeleteAccountRefusesLateSignIns(t *testing.T) {
+	h, _, _ := deleteHandler(t)
+	if s, res := call(t, h, "DELETE /account", "", nil, masterClaims(0)); s != http.StatusNoContent {
+		t.Fatalf("%d %v", s, res)
+	}
+	claims := map[string]string{"sub": userA, "email": "mp@example.test", "origin_jti": "jti-late"}
+	if s, res := callWith(t, h, "POST /sessions", map[string]string{"user-agent": chromeMac}, claims); s != http.StatusGone || res["error"] != "account_closed" {
+		t.Fatalf("late sign-in: %d %v", s, res)
+	}
+	if n := len(liveSessions(t, h)); n != 0 {
+		t.Errorf("sessions %d", n)
+	}
+}

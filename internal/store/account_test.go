@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -53,8 +54,14 @@ func TestDeleteAccountContract(t *testing.T) {
 			if items, err := s.ListItems(ctx, "da1"); err != nil || len(items) != 0 {
 				t.Errorf("items %d %v", len(items), err)
 			}
-			if fresh, _ := s.AddDevice(ctx, "da1", "dh1", "2026-12-19T11:00:00Z"); !fresh {
+			if hasDevice(t, s, "da1", "dh1") {
 				t.Error("device record left")
+			}
+			if _, err := s.AddDevice(ctx, "da1", "dh2", "2026-12-19T11:00:00Z"); !errors.Is(err, ErrClosed) {
+				t.Errorf("device recorded after the deletion: %v", err)
+			}
+			if err := s.CreateSession(ctx, "da1", Session{ID: "late", CreatedAt: "2026-12-19T11:00:00Z"}); !errors.Is(err, ErrClosed) {
+				t.Errorf("session recorded after the deletion: %v", err)
 			}
 			if all, err := s.ListSessions(ctx, "da1"); err != nil || len(all) != 1 {
 				t.Errorf("sessions are deleted last by the caller: %d %v", len(all), err)
@@ -98,4 +105,27 @@ func TestDeleteAccountFencesNewEntries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hasDevice reads the device record directly from the store.
+func hasDevice(t *testing.T, s Store, userID, hash string) bool {
+	t.Helper()
+	switch st := s.(type) {
+	case *Memory:
+		all, ok := memDevices.Load(st)
+		if !ok {
+			return false
+		}
+		_, ok = all.(*sync.Map).Load(userID + "/" + hash)
+		return ok
+	case *Dynamo:
+		var v map[string]any
+		err := st.get(context.Background(), userPK(userID), devicePrefix+hash, &v)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	t.Fatalf("store %T", s)
+	return false
 }

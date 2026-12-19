@@ -746,15 +746,12 @@ func (d *Dynamo) CreateSession(ctx context.Context, userID string, s Session) er
 	if err != nil {
 		return err
 	}
-	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+	// No new sign-in is recorded while the account is being deleted (see fence.go).
+	return d.fencedWrite(ctx, d.signInFenceCheck(userID, time.Now()), &types.Put{
 		TableName:           &d.Table,
 		Item:                withKey(av, userPK(userID), sessionPrefix+s.ID),
 		ConditionExpression: aws.String("attribute_not_exists(PK)"),
 	})
-	if isConditionFailed(err) {
-		return ErrExists
-	}
-	return err
 }
 
 func (d *Dynamo) GetSession(ctx context.Context, userID, sessionID string) (Session, error) {

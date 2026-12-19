@@ -365,3 +365,62 @@ func TestRecoveryCompleteKeepsTheTokenUntilSessionsEnd(t *testing.T) {
 		t.Fatalf("token used up: %d", s)
 	}
 }
+
+// nestedAdmin runs another /recovery/mfa request while the first one is inside ProveMFA.
+type nestedAdmin struct {
+	*fakeRecoveryAdmin
+	during func()
+}
+
+func (n *nestedAdmin) ProveMFA(ctx context.Context, user, code string) (bool, error) {
+	if n.during != nil {
+		during := n.during
+		n.during = nil
+		during()
+	}
+	return n.fakeRecoveryAdmin.ProveMFA(ctx, user, code)
+}
+
+// Only one /recovery/mfa request proves MFA at a time: a parallel one is refused before it
+// gives Cognito another temporary password. Fake data.
+func TestRecoveryMFAIsOneAtATime(t *testing.T) {
+	h, admin, _, _ := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	var inner int
+	var innerRes map[string]any
+	h.Recovery = &nestedAdmin{fakeRecoveryAdmin: admin, during: func() { inner, innerRes = recoveryMFA(t, h, token, rightTOTP) }}
+	if s, res := recoveryMFA(t, h, token, rightTOTP); s != http.StatusOK {
+		t.Fatalf("first: %d %v", s, res)
+	}
+	if inner != http.StatusConflict || innerRes["error"] != "mfa_in_progress" || admin.temps != 1 {
+		t.Fatalf("parallel: %d %v, temporary passwords %d", inner, innerRes, admin.temps)
+	}
+	// Once proven, a repeat touches Cognito no more.
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusOK || admin.temps != 1 {
+		t.Fatalf("repeat: %d, temporary passwords %d", s, admin.temps)
+	}
+}
+
+// A new recovery code does not replace a completion that already started: its retry still
+// finishes. Fake data.
+func TestRecoveryCodeKeepsAClaimedCompletion(t *testing.T) {
+	h, _, _, now := recoveryHandler(t)
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	base := h.Store
+	all, _ := base.ListSessions(context.Background(), userA)
+	h.Store = &failSessionStore{Store: base, fail: all[0].ID}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("sessions stuck: %d", s)
+	}
+	h.Store = base
+	*now = now.Add(recoveryResendGap + time.Second)
+	if s, _ := call(t, h, "POST /recovery/start", jsonBody(map[string]string{"email": mfaEmail}), nil, nil); s != http.StatusAccepted {
+		t.Fatalf("start: %d", s)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry after a new code was asked: %d %v", s, res)
+	}
+}
