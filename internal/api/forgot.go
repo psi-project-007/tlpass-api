@@ -445,6 +445,11 @@ func (h *Handler) claimCompletion(ctx context.Context, token string, r store.Rec
 			next.TTL = store.RecoveryTTL(now.Add(completionHold))
 		}
 		next.CompletingUntil = now.Add(completionLease).Format(time.RFC3339)
+		// The token stays valid at least as long as the lease, so everything that waits for a
+		// claimed completion (a master password change, a new code) waits for this writer too.
+		if exp, err := time.Parse(time.RFC3339, next.TokenExpiresAt); err != nil || exp.Before(now.Add(completionLease)) {
+			next.TokenExpiresAt = next.CompletingUntil
+		}
 		err := h.Store.PutRecovery(ctx, user, r.Version, next)
 		if err == nil {
 			next.Version = r.Version + 1

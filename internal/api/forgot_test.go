@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -617,5 +618,88 @@ func TestMasterChangeStopsAfterARecovery(t *testing.T) {
 	}
 	if p := profileOf(t, h); p.Slots.MasterPending != "" || p.Slots.Master != newSlot2 || len(cognito.set) != 1 {
 		t.Errorf("stale change stored: %+v %v", p.Slots, cognito.set)
+	}
+}
+
+// Codex (api #25): replacing the recovery key ends a recovery the old words began, MFA-proven
+// token included, so it cannot set a new password afterwards. A completion that has already
+// claimed its token is not cut off half done: the replacement waits (409). Fake data.
+func TestReplacingTheRecoveryKeyEndsARecovery(t *testing.T) {
+	const newSlot = "v1.DDDDDDDDDDDDDDDD.DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+	const newVerifier = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+	replace := `{"recoverySlot":"` + newSlot + `","verifier":"` + newVerifier + `"}`
+
+	h, _, cognito, _ := recoveryHandler(t)
+	if err := h.Store.CreateSession(context.Background(), userA, session.New("jti-here", "test", "", h.Now())); err != nil {
+		t.Fatal(err)
+	}
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusOK {
+		t.Fatalf("mfa: %d", s)
+	}
+	if s, res := call(t, h, "PUT /profile/recovery-key", replace, nil, masterClaims(0)); s != http.StatusOK {
+		t.Fatalf("replace: %d %v", s, res)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusForbidden || res["error"] != "invalid_token" {
+		t.Fatalf("token from the old words: %d %v", s, res)
+	}
+	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusForbidden {
+		t.Fatalf("mfa with the old token: %d", s)
+	}
+	if p := profileOf(t, h); p.Slots.Master == newSlot2 || len(cognito.set) != 0 {
+		t.Fatalf("recovered anyway: %+v %v", p.Slots, cognito.set)
+	}
+
+	h, _, cognito, _ = recoveryHandler(t)
+	if err := h.Store.CreateSession(context.Background(), userA, session.New("jti-here", "test", "", h.Now())); err != nil {
+		t.Fatal(err)
+	}
+	_, res = verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token = res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("failing completion: %d", s)
+	}
+	if s, res := call(t, h, "PUT /profile/recovery-key", replace, nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "recovery_in_progress" {
+		t.Fatalf("replace beside a claimed completion: %d %v", s, res)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+}
+
+// Codex (api #25): a completion retried just before its token runs out keeps the account to
+// itself for its whole lease: a master password change started after the token's original
+// expiry, while that retry still writes, waits (409 change_in_progress). Fake data.
+func TestCompletionLeaseOutlastsTheToken(t *testing.T) {
+	h, _, cognito, now := recoveryHandler(t)
+	if err := h.Store.CreateSession(context.Background(), userA, session.New("jti-here", "test", "", h.Now())); err != nil {
+		t.Fatal(err)
+	}
+	_, res := verifyRecovery(t, h, startRecovery(t, h), rightKey)
+	token := res["recoveryToken"].(string)
+	recoveryMFA(t, h, token, rightTOTP)
+	cognito.fail = map[int]bool{1: true}
+	if s, _ := completeRecovery(t, h, token); s != http.StatusInternalServerError {
+		t.Fatalf("failing completion: %d", s)
+	}
+	*now = now.Add(completionHold - 5*time.Second)
+	hook := &hookPasswords{fakeCognito: cognito}
+	h.Passwords = hook
+	var change int
+	var changeRes map[string]any
+	hook.before = func() {
+		*now = now.Add(10 * time.Second) // the token's first expiry has passed
+		claims := masterClaims(0)
+		claims["auth_time"] = strconv.FormatInt(now.Unix(), 10)
+		change, changeRes = call(t, h, "PUT /profile/master-password", masterBody(""), nil, claims)
+	}
+	if s, res := completeRecovery(t, h, token); s != http.StatusNoContent {
+		t.Fatalf("retry: %d %v", s, res)
+	}
+	if change != http.StatusConflict || changeRes["error"] != "change_in_progress" {
+		t.Fatalf("change beside the lease: %d %v", change, changeRes)
 	}
 }
