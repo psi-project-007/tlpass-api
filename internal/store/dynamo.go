@@ -342,9 +342,11 @@ const unlockResetPrefix = "UNLOCKRESET#"
 
 // ResetWrongUnlock puts the reset's record, sets lockout.wrongUnlock to 0 and lockout.lastReset
 // to the reset in one transaction; a record that is already there means this reset was
-// applied before, and nothing changes. Other lockout counters stay. While the account is
-// being deleted the deletion's fence stops both writes (ErrClosed), so no marker appears after
-// the deletion listed the account's records (TLP-011).
+// applied before, and nothing changes. Other lockout counters stay. A profile without a
+// lockout map (made before TLP-018, or with no wrong unlock yet) gets one, holding the reset,
+// in the same transaction as the record, so a later failure that names it is counted. While
+// the account is being deleted the deletion's fence stops both writes (ErrClosed), so no
+// marker appears after the deletion listed the account's records (TLP-011).
 func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
 	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
 	if err != nil {
@@ -355,20 +357,47 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 		Item:                withKey(map[string]types.AttributeValue{"ttl": ttl}, userPK(userID), unlockResetPrefix+reset),
 		ConditionExpression: aws.String("attribute_not_exists(PK)"),
 	}
-	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{
-			d.signInFenceCheck(userID, at),
-			{Put: marker},
-			{Update: &types.Update{
-				TableName:           &d.Table,
-				Key:                 key(userPK(userID), profileSK),
-				UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero, lockout.lastReset = :reset REMOVE lockout.wrongUnlockIds"),
-				ConditionExpression: aws.String("attribute_exists(lockout)"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{
-					":zero": &types.AttributeValueMemberN{Value: "0"}, ":reset": &types.AttributeValueMemberS{Value: reset},
-				},
-			}},
+	// The map may appear between the tries (a wrong unlock creates it), hence the third.
+	for _, create := range []bool{false, true, false} {
+		err = d.resetWrongUnlock(ctx, marker, userID, reset, at, create)
+		if !errors.Is(err, errNoLockout) {
+			return err
+		}
+	}
+	// No profile: remember the reset only.
+	err = d.fencedWrite(ctx, d.signInFenceCheck(userID, at), marker)
+	if errors.Is(err, ErrExists) {
+		return nil
+	}
+	return err
+}
+
+// errNoLockout: the profile update of resetWrongUnlock found no lockout map (create false), or
+// no profile or a map already there (create true).
+var errNoLockout = errors.New("no lockout map")
+
+func (d *Dynamo) resetWrongUnlock(ctx context.Context, marker *types.Put, userID, reset string, at time.Time, create bool) error {
+	update := &types.Update{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero, lockout.lastReset = :reset REMOVE lockout.wrongUnlockIds"),
+		ConditionExpression: aws.String("attribute_exists(lockout)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero": &types.AttributeValueMemberN{Value: "0"}, ":reset": &types.AttributeValueMemberS{Value: reset},
 		},
+	}
+	if create {
+		update.UpdateExpression = aws.String("SET lockout = :lockout")
+		update.ConditionExpression = aws.String("attribute_exists(PK) AND attribute_not_exists(lockout)")
+		update.ExpressionAttributeValues = map[string]types.AttributeValue{
+			":lockout": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{
+				"wrongUnlock": &types.AttributeValueMemberN{Value: "0"},
+				"lastReset":   &types.AttributeValueMemberS{Value: reset},
+			}},
+		}
+	}
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{d.signInFenceCheck(userID, at), {Put: marker}, {Update: update}},
 	})
 	var tce *types.TransactionCanceledException
 	if !errors.As(err, &tce) {
@@ -384,26 +413,23 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 	case failed(1):
 		return nil // applied before
 	case failed(2):
-		// No count to clear (no profile, or one from before TLP-018): remember the reset only.
-		err = d.fencedWrite(ctx, d.signInFenceCheck(userID, at), marker)
-		if errors.Is(err, ErrExists) {
-			return nil
-		}
+		return errNoLockout
 	}
 	return err
 }
 
-// ClearWrongUnlocksFrom is one conditional update: lockout.wrongUnlock >= seen.
-func (d *Dynamo) ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int) error {
+// ClearWrongUnlocksFrom is one conditional update: lockout.wrongUnlock >= seen, and the reset
+// generation is still gen when gen is given.
+func (d *Dynamo) ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int, gen *string) error {
+	cond, vals := generationCond("lockout.wrongUnlock >= :seen", gen)
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	vals[":seen"] = &types.AttributeValueMemberN{Value: strconv.Itoa(seen)}
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:           &d.Table,
-		Key:                 key(userPK(userID), profileSK),
-		UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
-		ConditionExpression: aws.String("lockout.wrongUnlock >= :seen"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":zero": &types.AttributeValueMemberN{Value: "0"},
-			":seen": &types.AttributeValueMemberN{Value: strconv.Itoa(seen)},
-		},
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeValues: vals,
 	})
 	if isConditionFailed(err) {
 		return nil
@@ -411,26 +437,54 @@ func (d *Dynamo) ClearWrongUnlocksFrom(ctx context.Context, userID string, seen 
 	return err
 }
 
+// generationCond adds to cond that lockout.lastReset is gen ("" for none); a nil gen adds
+// nothing.
+func generationCond(cond string, gen *string) (string, map[string]types.AttributeValue) {
+	vals := map[string]types.AttributeValue{}
+	switch {
+	case gen == nil:
+	case *gen == "":
+		cond += " AND attribute_not_exists(lockout.lastReset)"
+	default:
+		cond += " AND lockout.lastReset = :gen"
+		vals[":gen"] = &types.AttributeValueMemberS{Value: *gen}
+	}
+	return cond, vals
+}
+
 // EndWrongUnlocks resets lockout.wrongUnlock and deletes the session in one transaction, so a
-// failure leaves both as they were and a retry still ends the session.
-func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string) error {
+// failure leaves both as they were and a retry still ends the session. When the reset
+// generation is no longer gen (a right password elsewhere reset the count, which may have
+// grown again since), the session is deleted alone and the count stays.
+func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string, gen *string) error {
+	cond, vals := generationCond("attribute_exists(lockout)", gen)
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	session := &types.Delete{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), sessionPrefix+sessionID),
+		// Only the request that finds the session ends it, so only one sends the notice.
+		ConditionExpression: aws.String("attribute_exists(PK)"),
+	}
 	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
 			{Update: &types.Update{
 				TableName:                 &d.Table,
 				Key:                       key(userPK(userID), profileSK),
 				UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
-				ConditionExpression:       aws.String("attribute_exists(lockout)"),
-				ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}},
+				ConditionExpression:       aws.String(cond),
+				ExpressionAttributeValues: vals,
 			}},
-			{Delete: &types.Delete{
-				TableName: &d.Table,
-				Key:       key(userPK(userID), sessionPrefix+sessionID),
-				// Only the request that finds the session ends it, so only one sends the notice.
-				ConditionExpression: aws.String("attribute_exists(PK)"),
-			}},
+			{Delete: session},
 		},
 	})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && gen != nil && len(tce.CancellationReasons) == 2 &&
+		aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" &&
+		aws.ToString(tce.CancellationReasons[1].Code) != "ConditionalCheckFailed" {
+		_, err = d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+			TableName: session.TableName, Key: session.Key, ConditionExpression: session.ConditionExpression,
+		})
+	}
 	if isConditionFailed(err) {
 		return ErrNotFound
 	}
