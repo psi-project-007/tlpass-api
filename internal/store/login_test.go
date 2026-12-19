@@ -93,7 +93,7 @@ func TestLoginLockoutContract(t *testing.T) {
 				RecoveryVerifierHash: "h", Settings: DefaultSettings, CreatedAt: t0}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.AddWrongUnlock(ctx, "l1", "attempt-login-1"); err != nil {
+			if _, err := s.AddWrongUnlock(ctx, "l1", "attempt-login-1", nil); err != nil {
 				t.Fatal(err)
 			}
 			if n, err := s.CountLogin(ctx, "l1", "2026-12-18T11:00:00Z", "2026-12-18T10:45:00Z"); err != nil || n != 1 {
