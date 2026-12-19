@@ -32,6 +32,7 @@ func (h *Handler) createSession(ctx context.Context, req request, user string) r
 	if err != nil {
 		return internal(err)
 	}
+	h.noticeNewDevice(ctx, req, user, rec)
 	return jsonResponse(http.StatusCreated, rec)
 }
 
