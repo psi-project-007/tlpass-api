@@ -72,6 +72,9 @@ func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, createdAt st
 	}
 	m.signups[userID] = emailHash
 	m.verify[userID] = memVerify{v: v, createdAt: createdAt, emailHash: emailHash}
+	if all, ok := memFences.Load(m); ok {
+		all.(*sync.Map).Delete(userID) // a new account under this id (see fence.go)
+	}
 	return nil
 }
 

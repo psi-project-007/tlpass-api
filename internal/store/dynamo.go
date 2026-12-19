@@ -138,6 +138,8 @@ func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt 
 				TableName: &d.Table,
 				Item:      withKey(map[string]types.AttributeValue{"userId": str(userID)}, emailPK(emailHash), preloginSK),
 			}},
+			// A new account under this id is not held by the fence of a deleted one (see fence.go).
+			{Delete: &types.Delete{TableName: &d.Table, Key: fenceKey(userID)}},
 		},
 	})
 	if isConditionFailed(err) {
