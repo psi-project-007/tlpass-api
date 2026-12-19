@@ -607,11 +607,19 @@ func (d *Dynamo) CreateItem(ctx context.Context, userID string, it Item) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
-	})
-	if isConditionFailed(err) {
-		return ErrExists
+	// The put and the fence check commit together (see fence.go).
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		d.fenceCheck(userID, time.Now()),
+		{Put: &types.Put{TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
+	}})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			return ErrClosed
+		}
+		if aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
+			return ErrExists
+		}
 	}
 	return err
 }
@@ -637,7 +645,7 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 		if attempt > 0 {
 			time.Sleep(batchBackoff(attempt))
 		}
-		writes := make([]types.TransactWriteItem, len(pending))
+		writes := make([]types.TransactWriteItem, len(pending), len(pending)+1)
 		for i, it := range pending {
 			av, err := itemRecord(userID, it)
 			if err != nil {
@@ -647,6 +655,8 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 				TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
 			}}
 		}
+		// The fence check goes last, so item i keeps cancellation reason i (see fence.go).
+		writes = append(writes, d.fenceCheck(userID, time.Now()))
 		_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
 		if err == nil {
 			return pending, existing, nil
@@ -658,6 +668,9 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 				continue
 			}
 			return nil, existing, err
+		}
+		if n := len(pending); n < len(tce.CancellationReasons) && aws.ToString(tce.CancellationReasons[n].Code) == "ConditionalCheckFailed" {
+			return nil, existing, ErrClosed
 		}
 		// Drop the ids that are already stored; anything else (a conflict or throttling) is retried.
 		var next []Item

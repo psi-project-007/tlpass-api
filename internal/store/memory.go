@@ -276,6 +276,9 @@ func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error)
 func (m *Memory) CreateItem(_ context.Context, userID string, it Item) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fenced(userID, time.Now()) {
+		return ErrClosed
+	}
 	if m.items[userID] == nil {
 		m.items[userID] = map[string]Item{}
 	}
