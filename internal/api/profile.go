@@ -31,8 +31,9 @@ type profileView struct {
 	KDF   store.KDF `json:"kdf"`
 	Slots struct {
 		Master string `json:"master"`
-		// MasterPending is a new master slot Cognito already holds, after a change that
-		// stopped half-way (TLP-007): a login whose password fails Master tries it.
+		// MasterPending is a new master slot from a change that is running or stopped
+		// half-way (TLP-007): a login whose password fails Master tries it, and opens it only
+		// if Cognito took that password.
 		MasterPending string `json:"masterPending,omitempty"`
 	} `json:"slots"`
 	Settings store.Settings `json:"settings"`
@@ -62,9 +63,7 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 		EmailVerifiedAt:     p.EmailVerifiedAt,
 	}
 	view.Slots.Master = p.Slots.Master
-	if p.MasterPendingSetAt != "" {
-		view.Slots.MasterPending = p.Slots.MasterPending
-	}
+	view.Slots.MasterPending = p.Slots.MasterPending
 	return jsonResponse(http.StatusOK, view)
 }
 

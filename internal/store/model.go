@@ -57,8 +57,8 @@ type Profile struct {
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	CreatedAt            string   `dynamodbav:"createdAt"`
 	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
-	// MasterPendingSetAt is set once Cognito holds the Auth Hash of slots.masterPending: only
-	// then may a login with the new password promote it (TLP-007).
+	// MasterPendingSetAt is when the pending master slot was stored; a change that started
+	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
 }
 

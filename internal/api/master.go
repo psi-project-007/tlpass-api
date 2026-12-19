@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -86,42 +87,81 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 		return errorResponse(http.StatusBadRequest, "invalid_kdf")
 	}
 
-	if err := h.Store.SetPendingMaster(ctx, user, body.MasterSlot); err != nil {
+	// A change that started more than changeStale ago has stopped half-way: its pending slot
+	// may be replaced. A newer one is still running: one change at a time per account.
+	now := h.Now().UTC()
+	err = h.Store.SetPendingMaster(ctx, user, body.MasterSlot, now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano))
+	if errors.Is(err, store.ErrExists) {
+		return errorResponse(http.StatusConflict, "change_in_progress")
+	}
+	if err != nil {
 		return internal(err)
 	}
 	if err := h.Passwords.SetPassword(ctx, user, body.AuthHash); err != nil {
-		if cerr := h.Store.ClearPendingMaster(ctx, user); cerr != nil {
+		if cerr := h.Store.ClearPendingMaster(ctx, user, body.MasterSlot); cerr != nil {
 			slog.Error("master password: pending slot left after a Cognito failure", "err", cerr)
 		}
 		slog.Error("master password: Cognito refused the new password", "err", err)
 		return errorResponse(http.StatusInternalServerError, "change_failed")
 	}
-	err = h.Store.MarkPendingInCognito(ctx, user, h.now())
-	if err == nil && fault {
+	if fault {
 		err = errors.New("fault injected after the Cognito step")
-	}
-	if err == nil {
-		err = h.Store.PromotePendingMaster(ctx, user)
+	} else {
+		err = h.Store.PromotePendingMaster(ctx, user, body.MasterSlot)
 	}
 	if err != nil {
 		slog.Error("master password: slot not promoted", "err", err)
 		if rerr := h.Passwords.SetPassword(ctx, user, body.OldAuthHash); rerr != nil {
-			// Cognito keeps the new Auth Hash; the marked pending slot lets the new password in.
+			// Cognito keeps the new Auth Hash; the pending slot lets the new password in.
 			slog.Error("master password: rollback failed, the pending slot stays", "err", rerr)
-		} else if cerr := h.Store.ClearPendingMaster(ctx, user); cerr != nil {
+		} else if cerr := h.Store.ClearPendingMaster(ctx, user, body.MasterSlot); cerr != nil {
+			// Harmless: the new password no longer logs in, so nothing opens this slot.
 			slog.Error("master password: pending slot left after a rollback", "err", cerr)
 		}
 		return errorResponse(http.StatusInternalServerError, "change_failed")
 	}
+	return h.finishMasterChange(ctx, req, user, email)
+}
 
-	if err := h.deleteOtherSessions(ctx, user, claim(req, "origin_jti")); err != nil {
-		// The change itself is done; a session left behind is logged, not reported as a failure.
+// changeStale is how old a pending master slot must be before another change may replace it:
+// far beyond the API's 10-second Lambda timeout, so only a change that stopped is replaced.
+const changeStale = time.Minute
+
+// finishMasterChange ends every other session and sends the email, once the new slot is the
+// master slot. Each is tried again before it is given up. The change itself stands either way,
+// so the answer is still the profile, with "incomplete" naming what did not happen
+// ("sessions", "email"), for the portal to tell the user.
+func (h *Handler) finishMasterChange(ctx context.Context, req request, user, email string) response {
+	var incomplete []string
+	var err error
+	for try := 0; try < 3; try++ {
+		if err = h.deleteOtherSessions(ctx, user, claim(req, "origin_jti")); err == nil {
+			break
+		}
+	}
+	if err != nil {
 		slog.Error("master password: other sessions not all ended", "err", err)
+		incomplete = append(incomplete, "sessions")
 	}
-	if err := h.notify(ctx, email, masterChangedSubject, masterChangedText); err != nil {
-		slog.Error("master password email failed", "err", err)
+	if email != "" {
+		if err = h.notify(ctx, email, masterChangedSubject, masterChangedText); err != nil {
+			err = h.notify(ctx, email, masterChangedSubject, masterChangedText)
+		}
+		if err != nil {
+			slog.Error("master password email failed", "err", err)
+			incomplete = append(incomplete, "email")
+		}
 	}
-	return h.getProfile(ctx, req, user)
+	res := h.getProfile(ctx, req, user)
+	if len(incomplete) == 0 || res.StatusCode != http.StatusOK {
+		return res
+	}
+	var body map[string]any
+	if json.Unmarshal([]byte(res.Body), &body) != nil {
+		return res
+	}
+	body["incomplete"] = incomplete
+	return jsonResponse(http.StatusOK, body)
 }
 
 // deleteOtherSessions deletes every session record of the user except keep, trying them all.
@@ -143,18 +183,23 @@ func (h *Handler) deleteOtherSessions(ctx context.Context, user, keep string) er
 }
 
 // promoteMasterPassword is POST /profile/master-password/promote: after a change that stopped
-// half-way, a login with the new password unwrapped slots.masterPending, which proves it is
-// the slot Cognito holds. It becomes slots.master. 409 nothing_pending when no marked slot is
-// pending (an unmarked one never matches Cognito, so it cannot be promoted).
+// half-way with Cognito holding the new Auth Hash, a login with the new password opened
+// slots.masterPending, which proves it is the slot Cognito holds. It becomes slots.master, and
+// the change is finished like a normal one: other sessions end and the email goes out. The
+// sign-in must be fresh (403 reauth_required), as the login that opened the slot is. 409
+// nothing_pending when no slot is pending.
 func (h *Handler) promoteMasterPassword(ctx context.Context, req request, user string) response {
-	err := h.Store.PromotePendingMaster(ctx, user)
+	if !h.recentSignIn(req) {
+		return errorResponse(http.StatusForbidden, "reauth_required")
+	}
+	err := h.Store.PromotePendingMaster(ctx, user, "")
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusConflict, "nothing_pending")
 	}
 	if err != nil {
 		return internal(err)
 	}
-	return h.getProfile(ctx, req, user)
+	return h.finishMasterChange(ctx, req, user, claim(req, "email"))
 }
 
 const masterChangedSubject = "Your TLPass master password was changed"
