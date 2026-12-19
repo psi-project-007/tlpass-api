@@ -36,7 +36,7 @@ type Recovery struct {
 	// is emptying the account now. While it is live no email code finishes the start-over, so
 	// no fresh vault can be set up for that emptying to delete.
 	EmptyingUntil string `dynamodbav:"emptyingUntil,omitempty"`
-	MFAAttempts         int    `dynamodbav:"mfaAttempts"`
+	MFAAttempts   int    `dynamodbav:"mfaAttempts"`
 	// CompletingHash is the hash of the first /recovery/complete payload. Once set, only that
 	// payload can complete (or retry) the recovery, so two requests can never leave the
 	// master slot and the Cognito password from different passwords.
