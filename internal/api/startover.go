@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	startOverSubject        = "Your TLPass account was reset"
 	startOverWaitSubject    = "A reset of your TLPass account that deletes every entry was requested"
 	startOverReadySubject   = "Your TLPass account was reset: set it up again"
 	startOverReadyFor       = 7 * 24 * time.Hour
@@ -33,26 +32,24 @@ func startOverReady(r store.Recovery, now time.Time) bool {
 	return err == nil && now.Before(until)
 }
 
-// recoveryStartOver is POST /recovery/start-over {email, code, mfaCode?} (TLP-042, TPASS-233):
-// the master password and the recovery key are both lost. After the emailed code:
-//
-//   - with mfaCode (proven like TLP-038: a temporary password and the TOTP challenge), the
-//     account is emptied at once: 200 {reset: "done", recoveryToken};
-//   - without it, a startOver reset waits (72 hours; dev RESET_WAIT) with an emailed cancel
-//     link and the banner on signed-in sessions: 202 {completesAt}; 409 reset_pending;
-//   - once that wait is over and the account was emptied, the code alone gives the token.
+// recoveryStartOver is POST /recovery/start-over {email, code} (TLP-042, TPASS-233): the
+// master password and the recovery key are both lost. After the emailed code a startOver reset
+// always waits (72 hours; dev RESET_WAIT) with an emailed cancel link and the banner on
+// signed-in sessions: 202 {completesAt}; 409 reset_pending. An authenticator code does not
+// shorten it: Cognito checks a TOTP code only in a sign-in, which needs a temporary password
+// that replaces the owner's, so proving it would log the owner out before the owner could
+// cancel (Mohamed, 2026-12-20, Codex review on api #27). Once the wait is over and the account
+// was emptied, the code alone gives the token: 200 {reset: "done", recoveryToken}.
 //
 // The token finishes the start-over at POST /recovery/complete {recoveryToken, authHash}, which
 // sets only the new Auth Hash. Then the usual login sets up a new authenticator and a fresh
 // vault (POST /profile), new keys and a new recovery key.
 func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	var body struct {
-		Email   string `json:"email"`
-		Code    string `json:"code"`
-		MFACode string `json:"mfaCode,omitempty"`
+		Email string `json:"email"`
+		Code  string `json:"code"`
 	}
-	if !decode(req, &body) || !validEmail(body.Email) || !codeFormat.MatchString(body.Code) ||
-		(body.MFACode != "" && !codeFormat.MatchString(body.MFACode)) {
+	if !decode(req, &body) || !validEmail(body.Email) || !codeFormat.MatchString(body.Code) {
 		return errorResponse(http.StatusBadRequest, "invalid_request")
 	}
 	if h.Resets == nil || h.MFA == nil || h.Recovery == nil {
@@ -65,11 +62,11 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 	}
 	now := h.Now().UTC()
 	if startOverReady(r, now) && leaseLive(r.EmptyingUntil, now) {
-		// The timer (or an MFA-proven request) is emptying the account right now.
+		// The timer is emptying the account right now.
 		return errorResponse(http.StatusConflict, "start_over_in_progress")
 	}
 	if startOverReady(r, now) {
-		// The reset was allowed (MFA proven or the wait over). The token replaces this attempt
+		// The wait is over. The token replaces this attempt
 		// first, at the version read: of two requests with the same code only one goes on, and
 		// one whose attempt was used meanwhile (its token may since have set up a fresh vault)
 		// stops before it empties anything. Then emptying is finished if it was cut short; a
@@ -91,67 +88,7 @@ func (h *Handler) recoveryStartOver(ctx context.Context, req request) response {
 		return internal(err)
 	}
 
-	if body.MFACode == "" {
-		return h.startOverWait(ctx, user, email, r)
-	}
-
-	if r.MFAAttempts >= maxRecoveryTries {
-		return errorResponse(http.StatusTooManyRequests, "mfa_locked")
-	}
-	// ProveMFA gives Cognito a temporary password, which a later step cannot undo. As in
-	// /recovery/mfa, one request at a time claims the attempt first (counted up front, with a
-	// short lease), so a parallel or delayed one is refused before it touches Cognito.
-	if mfaClaimLive(r, now) {
-		return errorResponse(http.StatusConflict, "mfa_in_progress")
-	}
-	claimed := r
-	claimed.MFAAttempts++
-	claimed.MFAClaimUntil = now.Add(mfaClaimLease).Format(time.RFC3339)
-	if err := h.Store.PutRecovery(ctx, user, r.Version, claimed); errors.Is(err, store.ErrConflict) {
-		return errorResponse(http.StatusConflict, "mfa_in_progress")
-	} else if err != nil {
-		return internal(err)
-	}
-	claimed.Version = r.Version + 1
-	ok, err := h.Recovery.ProveMFA(ctx, user, body.MFACode)
-	next := claimed
-	next.MFAClaimUntil = ""
-	if ok || err != nil {
-		next.MFAAttempts = r.MFAAttempts // only a wrong code counts
-	}
-	if perr := h.Store.PutRecovery(ctx, user, claimed.Version, next); errors.Is(perr, store.ErrConflict) {
-		return errorResponse(http.StatusBadRequest, "invalid_code")
-	} else if perr != nil {
-		return internal(perr)
-	}
-	if errors.Is(err, ErrNoMFADevice) {
-		return errorResponse(http.StatusConflict, "no_mfa_device")
-	}
-	if err != nil {
-		return internal(err)
-	}
-	if !ok {
-		if next.MFAAttempts >= maxRecoveryTries {
-			return errorResponse(http.StatusTooManyRequests, "mfa_locked")
-		}
-		return errorResponse(http.StatusBadRequest, "invalid_mfa_code")
-	}
-	// The ready marker goes first: if the response is lost, the token runs out or a step below
-	// fails, a new email code finishes the start-over for 7 days.
-	r, err = h.markStartOverReady(ctx, user, false)
-	if err != nil {
-		return internal(err)
-	}
-	if res := h.finishStartOver(ctx, user); res != nil {
-		h.releaseEmptying(ctx, user)
-		return *res
-	}
-	h.tell(ctx, email, startOverSubject, startOverDeletedNotice+"Log in with your new master password to set the account up again. "+startOverNotMeNotice)
-	token, res := h.issueStartOverToken(ctx, user, r)
-	if res != nil {
-		return *res
-	}
-	return startOverDone(user, token)
+	return h.startOverWait(ctx, user, email, r)
 }
 
 func startOverDone(user, token string) response {
@@ -249,19 +186,16 @@ func (h *Handler) useUpCode(ctx context.Context, user string, r store.Recovery) 
 // every later failure can be finished from a new email code. The same write takes the
 // emptying lease (EmptyingUntil): until the caller has emptied the account and released it
 // (or the lease runs out), an email code is refused rather than set up a fresh vault the
-// emptying would delete. fresh drops the rest of the record (a running recovery attempt or
-// token). It returns the record as stored.
-func (h *Handler) markStartOverReady(ctx context.Context, user string, fresh bool) (store.Recovery, error) {
+// emptying would delete. It drops the rest of the record (a running recovery attempt or
+// token) and returns the record as stored.
+func (h *Handler) markStartOverReady(ctx context.Context, user string) (store.Recovery, error) {
 	until := h.Now().UTC().Add(startOverReadyFor)
 	for try := 0; ; try++ {
 		r, err := h.Store.GetRecovery(ctx, user)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return store.Recovery{}, err
 		}
-		next := r
-		if fresh {
-			next = store.Recovery{EmailHash: r.EmailHash, SentAt: r.SentAt}
-		}
+		next := store.Recovery{EmailHash: r.EmailHash, SentAt: r.SentAt}
 		next.StartOverReadyUntil = until.Format(time.RFC3339)
 		next.EmptyingUntil = h.Now().UTC().Add(emptyingLease).Format(time.RFC3339)
 		next.TTL = max(next.TTL, until.Unix())
@@ -356,7 +290,7 @@ func (h *Handler) runStartOver(ctx context.Context, user string) error {
 // The marker is written first: while the vault is still there, a failure leaves the claimed
 // reset restorable for the retry, and once the marker exists an email code also finishes it.
 func (h *Handler) readyStartOver(ctx context.Context, user string) error {
-	if _, err := h.markStartOverReady(ctx, user, true); err != nil {
+	if _, err := h.markStartOverReady(ctx, user); err != nil {
 		return err
 	}
 	// Done or failed, this run no longer empties anything: an email code may go on.

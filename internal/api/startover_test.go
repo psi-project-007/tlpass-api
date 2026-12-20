@@ -16,13 +16,35 @@ import (
 // TPASS-233 tests (TLP-042, start over when the master password and the recovery key are
 // both lost). Fake data only.
 
-func startOver(t *testing.T, h *Handler, code, mfaCode string) (int, map[string]any) {
+func startOver(t *testing.T, h *Handler, code string) (int, map[string]any) {
 	t.Helper()
-	body := map[string]string{"email": mfaEmail, "code": code}
-	if mfaCode != "" {
-		body["mfaCode"] = mfaCode
+	return call(t, h, "POST /recovery/start-over", jsonBody(map[string]string{"email": mfaEmail, "code": code}), nil, nil)
+}
+
+// readyStartOver runs a start-over through its wait and its timer, then returns a token from
+// a new email code alone.
+func readyStartOver(t *testing.T, w waitSetup) string {
+	t.Helper()
+	if s, res := startOver(t, w.h, startRecovery(t, w.h)); s != http.StatusAccepted {
+		t.Fatalf("start over: %d %v", s, res)
 	}
-	return call(t, h, "POST /recovery/start-over", jsonBody(body), nil, nil)
+	*w.now = w.now.Add(2*time.Minute + time.Second) // the wait and the one-code-a-minute limit
+	w.fireStartOver(t)
+	s, res := startOver(t, w.h, startRecovery(t, w.h))
+	if s != http.StatusOK || res["reset"] != "done" || res["recoveryToken"] == nil {
+		t.Fatalf("token after the wait: %d %v", s, res)
+	}
+	return res["recoveryToken"].(string)
+}
+
+// fireStartOver runs every start-over timer that is set, as EventBridge Scheduler would.
+func (w waitSetup) fireStartOver(t *testing.T) {
+	t.Helper()
+	for name := range w.timers.set {
+		if err := w.h.CompleteReset(context.Background(), reset.Fired{UserID: userA, Type: reset.TypeStartOver, ScheduleName: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func completeStartOver(t *testing.T, h *Handler, token string) (int, map[string]any) {
@@ -51,72 +73,57 @@ func emptied(t *testing.T, h *Handler) {
 	}
 }
 
-// Story AC1-AC4, TPASS-233 AC1-AC3: the email code and the authenticator code empty the
-// account at once: TOTP off, every session ended, every entry deleted, an email sent. The
-// token then sets only the new master password, once; the recovery key paths refuse it.
-func TestStartOverWithAuthenticator(t *testing.T) {
-	h, admin, cognito, _ := recoveryHandler(t)
-	mfa := h.MFA.(*fakeMFA)
-	addItems(t, h, 3)
-	code := startRecovery(t, h)
-	s, res := startOver(t, h, code, rightTOTP)
-	if s != http.StatusOK || res["reset"] != "done" || admin.temps != 1 {
-		t.Fatalf("start over: %d %v (temps %d)", s, res, admin.temps)
+// Mohamed's decision (2026-12-20, Codex review on api #27): an authenticator code no longer
+// starts over at once, because proving it gives Cognito a temporary password. A request that
+// carries one is refused before anything changes; the only way is the 72-hour wait. Fake data.
+func TestStartOverAlwaysWaits(t *testing.T) {
+	w := waitHandler(t)
+	admin := w.h.Recovery.(*fakeRecoveryAdmin)
+	addItems(t, w.h, 2)
+	code := startRecovery(t, w.h)
+	body := jsonBody(map[string]string{"email": mfaEmail, "code": code, "mfaCode": rightTOTP})
+	if s, res := call(t, w.h, "POST /recovery/start-over", body, nil, nil); s != http.StatusBadRequest || res["error"] != "invalid_request" {
+		t.Fatalf("with an authenticator code: %d %v", s, res)
 	}
-	token := res["recoveryToken"].(string)
-	emptied(t, h)
-	if mfa.disabled != 1 || sessionCount(t, h) != 0 {
-		t.Fatalf("disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
+	if s, res := startOver(t, w.h, "000000"); s != http.StatusBadRequest || res["error"] != "invalid_code" {
+		t.Fatalf("wrong email code: %d %v", s, res)
 	}
-	if n := mfaNotes(t, h); len(n) != 1 || n[0] != startOverSubject {
-		t.Fatalf("notes %v", n)
+	if items, _ := w.h.Store.ListItems(context.Background(), userA); len(items) != 2 || admin.temps != 0 || len(w.timers.set) != 0 || w.mfa.disabled != 0 {
+		t.Fatalf("changed before the wait: %d items, temps %d, timers %v, disabled %d", len(items), admin.temps, w.timers.set, w.mfa.disabled)
 	}
-	if s, _ := recoveryMFA(t, h, token, rightTOTP); s != http.StatusForbidden {
-		t.Fatalf("mfa with a start-over token: %d", s)
+	if s, res := startOver(t, w.h, code); s != http.StatusAccepted || res["completesAt"] == nil {
+		t.Fatalf("the same code starts the wait: %d %v", s, res)
 	}
-	if s, _ := requestWait(t, h, token); s != http.StatusForbidden {
-		t.Fatalf("request wait with a start-over token: %d", s)
-	}
-	if s, res := completeStartOver(t, h, token); s != http.StatusNoContent || len(cognito.set) != 1 || cognito.set[0] != newHash {
-		t.Fatalf("complete: %d %v %v", s, res, cognito.set)
-	}
-	if s, _ := completeStartOver(t, h, token); s != http.StatusForbidden {
-		t.Fatalf("token used twice: %d", s)
-	}
-	// The usual first login sets up a fresh vault for the same account.
-	if s, res := call(t, h, "POST /profile", profileJSON, nil, map[string]string{"sub": userA, "email": mfaEmail}); s != http.StatusOK {
-		t.Fatalf("fresh vault: %d %v", s, res)
+	if items, _ := w.h.Store.ListItems(context.Background(), userA); len(items) != 2 || admin.temps != 0 || sessionCount(t, w.h) == 0 {
+		t.Fatalf("emptied before the wait: %d items, temps %d", len(items), admin.temps)
 	}
 }
 
-// TPASS-233 AC1: a wrong code changes nothing; the 5th wrong authenticator code ends it.
-func TestStartOverChecks(t *testing.T) {
-	h, admin, _, _ := recoveryHandler(t)
-	addItems(t, h, 1)
-	code := startRecovery(t, h)
-	if s, res := startOver(t, h, "000000", rightTOTP); s != http.StatusBadRequest || res["error"] != "invalid_code" {
-		t.Fatalf("wrong email code: %d %v", s, res)
+// Story AC1-AC4, TPASS-233 AC2-AC3: after the wait the token sets only the new master password,
+// once; the recovery key paths refuse it, and the usual first login sets up a fresh vault.
+func TestStartOverTokenAfterTheWait(t *testing.T) {
+	w := waitHandler(t)
+	cognito := w.h.Passwords.(*fakeCognito)
+	addItems(t, w.h, 3)
+	token := readyStartOver(t, w)
+	emptied(t, w.h)
+	if w.mfa.disabled != 1 || sessionCount(t, w.h) != 0 {
+		t.Fatalf("disabled %d, sessions %d", w.mfa.disabled, sessionCount(t, w.h))
 	}
-	for i := 1; i <= maxRecoveryTries; i++ {
-		s, res := startOver(t, h, code, "135790")
-		want := "invalid_mfa_code"
-		if i == maxRecoveryTries {
-			want = "mfa_locked"
-		}
-		if res["error"] != want || (want == "invalid_mfa_code") != (s == http.StatusBadRequest) {
-			t.Fatalf("try %d: %d %v", i, s, res)
-		}
+	if s, _ := recoveryMFA(t, w.h, token, rightTOTP); s != http.StatusForbidden {
+		t.Fatalf("mfa with a start-over token: %d", s)
 	}
-	if s, res := startOver(t, h, code, rightTOTP); s != http.StatusTooManyRequests {
-		t.Fatalf("after the lock: %d %v", s, res)
+	if s, _ := requestWait(t, w.h, token); s != http.StatusForbidden {
+		t.Fatalf("request wait with a start-over token: %d", s)
 	}
-	if items, _ := h.Store.ListItems(context.Background(), userA); len(items) != 1 || admin.temps != maxRecoveryTries {
-		t.Fatalf("items %d, temps %d", len(items), admin.temps)
+	if s, res := completeStartOver(t, w.h, token); s != http.StatusNoContent || len(cognito.set) != 1 || cognito.set[0] != newHash {
+		t.Fatalf("complete: %d %v %v", s, res, cognito.set)
 	}
-	admin.noMFA = true
-	code = startRecoveryLater(t, h)
-	if s, res := startOver(t, h, code, rightTOTP); s != http.StatusConflict || res["error"] != "no_mfa_device" {
-		t.Fatalf("no device: %d %v", s, res)
+	if s, _ := completeStartOver(t, w.h, token); s != http.StatusForbidden {
+		t.Fatalf("token used twice: %d", s)
+	}
+	if s, res := call(t, w.h, "POST /profile", profileJSON, nil, map[string]string{"sub": userA, "email": mfaEmail}); s != http.StatusOK {
+		t.Fatalf("fresh vault: %d %v", s, res)
 	}
 }
 
@@ -137,7 +144,7 @@ func startRecoveryLater(t *testing.T, h *Handler) string {
 func TestStartOverAfterWait(t *testing.T) {
 	w := waitHandler(t)
 	addItems(t, w.h, 2)
-	s, res := startOver(t, w.h, startRecovery(t, w.h), "")
+	s, res := startOver(t, w.h, startRecovery(t, w.h))
 	if s != http.StatusAccepted || res["completesAt"] != fixedNow.Add(2*time.Minute).UTC().Format(time.RFC3339) {
 		t.Fatalf("start over: %d %v", s, res)
 	}
@@ -145,7 +152,7 @@ func TestStartOverAfterWait(t *testing.T) {
 		t.Fatalf("notes %v", n)
 	}
 	*w.now = w.now.Add(time.Minute + time.Second)
-	if s, res := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusConflict || res["error"] != "reset_pending" {
+	if s, res := startOver(t, w.h, startRecovery(t, w.h)); s != http.StatusConflict || res["error"] != "reset_pending" {
 		t.Fatalf("second request: %d %v", s, res)
 	}
 	if items, _ := w.h.Store.ListItems(context.Background(), userA); len(items) != 2 {
@@ -166,7 +173,7 @@ func TestStartOverAfterWait(t *testing.T) {
 	}
 
 	*w.now = w.now.Add(time.Minute + time.Second)
-	s, res = startOver(t, w.h, startRecovery(t, w.h), "")
+	s, res = startOver(t, w.h, startRecovery(t, w.h))
 	if s != http.StatusOK || res["recoveryToken"] == nil {
 		t.Fatalf("finish: %d %v", s, res)
 	}
@@ -180,7 +187,7 @@ func TestStartOverAfterWait(t *testing.T) {
 		t.Fatalf("start: %d", s)
 	}
 	if code, err := w.h.Store.GetTestCode(context.Background(), mfaEmail, w.h.Now()); err == nil && code != "" {
-		if s, _ := startOver(t, w.h, code, ""); s == http.StatusOK {
+		if s, _ := startOver(t, w.h, code); s == http.StatusOK {
 			t.Fatal("start-over finished after its 7 days")
 		}
 	}
@@ -195,46 +202,19 @@ func later(h *Handler, d time.Duration) {
 	}
 }
 
-// A start-over proven with the authenticator stays finishable when its response is lost or
-// its token runs out: a new email code alone gives a new token for 7 days.
+// A finished wait stays finishable when the token's response is lost or the token runs out:
+// a new email code alone gives a new token for 7 days.
 func TestStartOverResumesAfterALostToken(t *testing.T) {
-	h, _, cognito, _ := recoveryHandler(t)
-	addItems(t, h, 2)
-	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
-		t.Fatalf("start over: %d %v", s, res)
-	}
-	emptied(t, h)
-	later(h, recoveryTokenTTL+time.Minute)
-	s, res := startOver(t, h, startRecovery(t, h), "")
+	w := waitHandler(t)
+	addItems(t, w.h, 2)
+	readyStartOver(t, w)
+	emptied(t, w.h)
+	later(w.h, recoveryTokenTTL+time.Minute)
+	s, res := startOver(t, w.h, startRecovery(t, w.h))
 	if s != http.StatusOK || res["recoveryToken"] == nil {
 		t.Fatalf("resume: %d %v", s, res)
 	}
-	if s, res := completeStartOver(t, h, res["recoveryToken"].(string)); s != http.StatusNoContent || len(cognito.set) != 1 {
-		t.Fatalf("complete: %d %v", s, res)
-	}
-}
-
-// A start-over proven with the authenticator that fails part way is finished by a new email
-// code: the rest of the account is emptied then, and the token works.
-func TestStartOverFinishesAfterAFailedStep(t *testing.T) {
-	h, _, _, _ := recoveryHandler(t)
-	mfa := h.MFA.(*fakeMFA)
-	addItems(t, h, 2)
-	mfa.failDisable = true
-	if s, _ := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusInternalServerError {
-		t.Fatalf("failed run: %d", s)
-	}
-	mfa.failDisable = false
-	later(h, recoveryResendGap+time.Second)
-	s, res := startOver(t, h, startRecovery(t, h), "")
-	if s != http.StatusOK || res["recoveryToken"] == nil {
-		t.Fatalf("finish: %d %v", s, res)
-	}
-	emptied(t, h)
-	if mfa.disabled != 1 || sessionCount(t, h) != 0 {
-		t.Fatalf("disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
-	}
-	if s, res := completeStartOver(t, h, res["recoveryToken"].(string)); s != http.StatusNoContent {
+	if s, res := completeStartOver(t, w.h, res["recoveryToken"].(string)); s != http.StatusNoContent || len(w.h.Passwords.(*fakeCognito).set) != 1 {
 		t.Fatalf("complete: %d %v", s, res)
 	}
 }
@@ -244,7 +224,7 @@ func TestStartOverFinishesAfterAFailedStep(t *testing.T) {
 func TestTimedStartOverStaysFinishable(t *testing.T) {
 	w := waitHandler(t)
 	addItems(t, w.h, 2)
-	if s, res := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+	if s, res := startOver(t, w.h, startRecovery(t, w.h)); s != http.StatusAccepted {
 		t.Fatalf("start over: %d %v", s, res)
 	}
 	var name string
@@ -261,7 +241,7 @@ func TestTimedStartOverStaysFinishable(t *testing.T) {
 		t.Fatalf("reset not kept for the retry: %+v %v", p.PendingReset, err)
 	}
 	w.mfa.failDisable = false
-	s, res := startOver(t, w.h, startRecovery(t, w.h), "")
+	s, res := startOver(t, w.h, startRecovery(t, w.h))
 	if s != http.StatusOK || res["recoveryToken"] == nil {
 		t.Fatalf("finish by email code: %d %v", s, res)
 	}
@@ -290,23 +270,22 @@ func (s staleProfiles) GetProfile(ctx context.Context, user string) (store.Profi
 // Two start-overs racing with the same email code: the one that loses gets 409, not a crash.
 func TestStartOverRaceIsAConflict(t *testing.T) {
 	w := waitHandler(t)
-	if s, _ := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+	if s, _ := startOver(t, w.h, startRecovery(t, w.h)); s != http.StatusAccepted {
 		t.Fatalf("first: %d", s)
 	}
 	*w.now = w.now.Add(time.Minute + time.Second)
 	code := startRecovery(t, w.h)
 	w.h.Store = staleProfiles{w.h.Store}
-	if s, res := startOver(t, w.h, code, ""); s != http.StatusConflict || res["error"] != "reset_pending" {
+	if s, res := startOver(t, w.h, code); s != http.StatusConflict || res["error"] != "reset_pending" {
 		t.Fatalf("second: %d %v", s, res)
 	}
 }
 
 // The start-over record lives as long as its 7-day ready marker, also after a token is issued.
 func TestStartOverRecordOutlivesTheToken(t *testing.T) {
-	h, _, _, _ := recoveryHandler(t)
-	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
-		t.Fatalf("start over: %d %v", s, res)
-	}
+	w := waitHandler(t)
+	h := w.h
+	readyStartOver(t, w)
 	r, err := h.Store.GetRecovery(context.Background(), userA)
 	if err != nil || r.TTL < h.Now().Add(startOverReadyFor).Unix() {
 		t.Fatalf("record TTL %d, ready until %s (%v)", r.TTL, r.StartOverReadyUntil, err)
@@ -331,9 +310,9 @@ func (s *slowPasswords) SetPassword(ctx context.Context, user, hash string) erro
 // Two completions of one start-over token with different passwords: the first binds the token,
 // the other is refused before it reaches Cognito. Fake data.
 func TestStartOverCompletionIsBoundToOnePassword(t *testing.T) {
-	h, _, cognito, _ := recoveryHandler(t)
-	_, res := startOver(t, h, startRecovery(t, h), rightTOTP)
-	token := res["recoveryToken"].(string)
+	w := waitHandler(t)
+	h, cognito := w.h, w.h.Passwords.(*fakeCognito)
+	token := readyStartOver(t, w)
 	var other int
 	var otherRes map[string]any
 	h.Passwords = &slowPasswords{fakeCognito: cognito, during: func() {
@@ -344,22 +323,6 @@ func TestStartOverCompletionIsBoundToOnePassword(t *testing.T) {
 	}
 	if other != http.StatusConflict || otherRes["error"] != "recovery_in_progress" || len(cognito.set) != 1 || cognito.set[0] != newHash {
 		t.Fatalf("other: %d %v, passwords set %v", other, otherRes, cognito.set)
-	}
-}
-
-// Only one start-over request proves MFA at a time: a parallel one with the same code is
-// refused before it gives Cognito another temporary password. Fake data.
-func TestStartOverMFAIsOneAtATime(t *testing.T) {
-	h, admin, _, _ := recoveryHandler(t)
-	code := startRecovery(t, h)
-	var inner int
-	var innerRes map[string]any
-	h.Recovery = &nestedAdmin{fakeRecoveryAdmin: admin, during: func() { inner, innerRes = startOver(t, h, code, rightTOTP) }}
-	if s, res := startOver(t, h, code, rightTOTP); s != http.StatusOK {
-		t.Fatalf("first: %d %v", s, res)
-	}
-	if inner != http.StatusConflict || innerRes["error"] != "mfa_in_progress" || admin.temps != 1 {
-		t.Fatalf("parallel: %d %v, temporary passwords %d", inner, innerRes, admin.temps)
 	}
 }
 
@@ -399,28 +362,28 @@ func TestStartOverWaitNeedsTheEmailAndUsesUpTheCode(t *testing.T) {
 	base := w.h.Store
 	fail := true
 	w.h.Store = failNote{base, &fail}
-	if s, _ := startOver(t, w.h, code, ""); s != http.StatusInternalServerError {
+	if s, _ := startOver(t, w.h, code); s != http.StatusInternalServerError {
 		t.Fatalf("without the email: %d", s)
 	}
 	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
 		t.Fatalf("reset kept without its email: %+v %v", p.PendingReset, w.timers.set)
 	}
 	w.h.Store = failCodeUse{base, &fail}
-	if s, _ := startOver(t, w.h, code, ""); s != http.StatusInternalServerError {
+	if s, _ := startOver(t, w.h, code); s != http.StatusInternalServerError {
 		t.Fatalf("code not used up: %d", s)
 	}
 	if p, _ := base.GetProfile(context.Background(), userA); p.PendingReset != nil || len(w.timers.set) != 0 {
 		t.Fatalf("reset kept with the code usable: %+v %v", p.PendingReset, w.timers.set)
 	}
 	fail = false
-	if s, res := startOver(t, w.h, code, ""); s != http.StatusAccepted {
+	if s, res := startOver(t, w.h, code); s != http.StatusAccepted {
 		t.Fatalf("retry: %d %v", s, res)
 	}
 	p, _ := base.GetProfile(context.Background(), userA)
 	if s, _ := call(t, w.h, "DELETE /profile/pending-reset", "", nil, map[string]string{"sub": userA}); s != http.StatusOK || p.PendingReset == nil {
 		t.Fatalf("cancel: %d", s)
 	}
-	if s, _ := startOver(t, w.h, code, ""); s != http.StatusBadRequest {
+	if s, _ := startOver(t, w.h, code); s != http.StatusBadRequest {
 		t.Fatalf("the same code again: %d", s)
 	}
 	if len(w.timers.set) != 0 {
@@ -431,17 +394,16 @@ func TestStartOverWaitNeedsTheEmailAndUsesUpTheCode(t *testing.T) {
 // Two requests with the same email code on a ready account: the late one stops before it
 // empties anything, so a fresh vault the first one's token set up meanwhile stays. Fake data.
 func TestStartOverLateCodeKeepsTheFreshVault(t *testing.T) {
-	h, _, _, _ := recoveryHandler(t)
+	w := waitHandler(t)
+	h := w.h
 	ctx := context.Background()
-	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusOK {
-		t.Fatalf("start over: %d %v", s, res)
-	}
+	readyStartOver(t, w)
 	later(h, recoveryResendGap+time.Second)
 	code := startRecovery(t, h)
 	base := h.Store
 	inner := 0
 	h.Store = &profileHookStore{Store: base, before: func() {
-		s, res := startOver(t, h, code, "")
+		s, res := startOver(t, h, code)
 		if inner = s; s != http.StatusOK {
 			return
 		}
@@ -452,7 +414,7 @@ func TestStartOverLateCodeKeepsTheFreshVault(t *testing.T) {
 			t.Errorf("fresh vault: %d %v", s, res)
 		}
 	}}
-	s, _ := startOver(t, h, code, "")
+	s, _ := startOver(t, h, code)
 	h.Store = base
 	if inner == http.StatusOK {
 		if s != http.StatusBadRequest {
@@ -466,25 +428,35 @@ func TestStartOverLateCodeKeepsTheFreshVault(t *testing.T) {
 	}
 }
 
-// A start-over waits for a running master password change instead of removing its slot
-// (409 change_in_progress, nothing deleted); once that change has gone stale, a new email
-// code finishes it. Fake data.
+// A start-over waits for a running master password change instead of removing its slot: the
+// timer's run fails (nothing deleted) and is retried; once that change has gone stale, a new
+// email code finishes it. Fake data.
 func TestStartOverWaitsForARunningPasswordChange(t *testing.T) {
-	h, _, _, _ := recoveryHandler(t)
+	w := waitHandler(t)
+	h := w.h
 	ctx := context.Background()
 	addItems(t, h, 2)
+	if s, res := startOver(t, h, startRecovery(t, h)); s != http.StatusAccepted {
+		t.Fatalf("start over: %d %v", s, res)
+	}
+	*w.now = w.now.Add(2*time.Minute + time.Second)
 	now := h.Now().UTC()
 	if err := h.Store.SetPendingMaster(ctx, userA, "running", now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
-	if s, res := startOver(t, h, startRecovery(t, h), rightTOTP); s != http.StatusConflict || res["error"] != "change_in_progress" {
-		t.Fatalf("beside a running change: %d %v", s, res)
+	for name := range w.timers.set {
+		if err := h.CompleteReset(ctx, reset.Fired{UserID: userA, Type: reset.TypeStartOver, ScheduleName: name}); err == nil {
+			t.Fatal("the timer ran beside a running change")
+		}
 	}
 	if items, _ := h.Store.ListItems(ctx, userA); len(items) != 2 || profileOf(t, h).Slots.MasterPending != "running" {
 		t.Fatalf("emptied beside a running change: %d items", len(items))
 	}
+	if s, res := startOver(t, h, startRecovery(t, h)); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("email code beside a running change: %d %v", s, res)
+	}
 	later(h, changeStale+recoveryResendGap)
-	if s, res := startOver(t, h, startRecovery(t, h), ""); s != http.StatusOK || res["recoveryToken"] == nil {
+	if s, res := startOver(t, h, startRecovery(t, h)); s != http.StatusOK || res["recoveryToken"] == nil {
 		t.Fatalf("after the change went stale: %d %v", s, res)
 	}
 	emptied(t, h)
@@ -498,7 +470,7 @@ func TestStartOverTimerAndEmailCodeTakeTurns(t *testing.T) {
 	w := waitHandler(t)
 	ctx := context.Background()
 	addItems(t, w.h, 2)
-	if s, res := startOver(t, w.h, startRecovery(t, w.h), ""); s != http.StatusAccepted {
+	if s, res := startOver(t, w.h, startRecovery(t, w.h)); s != http.StatusAccepted {
 		t.Fatalf("start over: %d %v", s, res)
 	}
 	*w.now = w.now.Add(2 * time.Minute) // the wait is over
@@ -506,7 +478,7 @@ func TestStartOverTimerAndEmailCodeTakeTurns(t *testing.T) {
 	var innerRes map[string]any
 	w.h.MFA = &hookMFA{fakeMFA: w.mfa, during: func() {
 		// The timer has published the ready marker; the owner asks for a code now.
-		inner, innerRes = startOver(t, w.h, startRecovery(t, w.h), "")
+		inner, innerRes = startOver(t, w.h, startRecovery(t, w.h))
 		if inner != http.StatusOK {
 			return
 		}
@@ -530,7 +502,7 @@ func TestStartOverTimerAndEmailCodeTakeTurns(t *testing.T) {
 	}
 	emptied(t, w.h)
 	*w.now = w.now.Add(time.Minute + time.Second)
-	s, res := startOver(t, w.h, startRecovery(t, w.h), "")
+	s, res := startOver(t, w.h, startRecovery(t, w.h))
 	if s != http.StatusOK {
 		t.Fatalf("finish after the timer: %d %v", s, res)
 	}
@@ -543,13 +515,10 @@ func TestStartOverTimerAndEmailCodeTakeTurns(t *testing.T) {
 // start-over fence allows sessions) ends when the start-over completes; if it cannot be
 // ended the token stays for the same request to try again. Fake data.
 func TestStartOverCompletionEndsSessionsMadeMeanwhile(t *testing.T) {
-	h, _, _, _ := recoveryHandler(t)
+	w := waitHandler(t)
+	h := w.h
 	ctx := context.Background()
-	s, res := startOver(t, h, startRecovery(t, h), rightTOTP)
-	if s != http.StatusOK {
-		t.Fatalf("start over: %d %v", s, res)
-	}
-	token := res["recoveryToken"].(string)
+	token := readyStartOver(t, w)
 	if err := h.Store.CreateSession(ctx, userA, session.New("old-password-jti", "test", "", h.Now())); err != nil {
 		t.Fatal(err)
 	}
