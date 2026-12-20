@@ -505,14 +505,20 @@ func TestListItemsPages(t *testing.T) {
 	}
 
 	// The other user continuing with our token sees only their own items after it.
-	firstToken := base64.RawURLEncoding.EncodeToString([]byte(ids[1]))
+	firstToken := base64.RawURLEncoding.EncodeToString([]byte(`{"after":"` + ids[1] + `","watermark":"2026-12-09T10:00:00.000000Z"}`))
 	_, body := call(t, h, "GET /items?nextToken="+firstToken, "", nil, other)
 	items := body["items"].([]any)
 	if len(items) != 1 || items[0].(map[string]any)["id"] != "2c9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed" {
 		t.Fatalf("other user with our token: %v", items)
 	}
 
-	for _, bad := range []string{"not-base64!", base64.RawURLEncoding.EncodeToString([]byte("USER#someone"))} {
+	for _, bad := range []string{
+		"not-base64!",
+		base64.RawURLEncoding.EncodeToString([]byte("USER#someone")),
+		base64.RawURLEncoding.EncodeToString([]byte(ids[1])),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"after":"USER#someone","watermark":"2026-12-09T10:00:00.000000Z"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"after":"` + ids[1] + `"}`)),
+	} {
 		if s, _ := call(t, h, "GET /items?nextToken="+url.QueryEscape(bad), "", nil, userClaims); s != http.StatusBadRequest {
 			t.Errorf("token %q: %d", bad, s)
 		}
