@@ -59,8 +59,13 @@ func (h *Handler) resendCode(ctx context.Context, req request) response {
 	return response{StatusCode: http.StatusAccepted, Headers: headers}
 }
 
-// testInbox returns the last code sent to a reserved .test address, for end-to-end tests
-// on dev and local runs. It is off (404) unless TestInbox is set, and never answers for
+type testInboxView struct {
+	Code          string   `json:"code,omitempty"`
+	Notifications []string `json:"notifications"`
+}
+
+// testInbox returns the last code sent to a reserved .test address and the subjects of the
+// notices sent to it in the last day, for end-to-end tests on dev and local runs. It is off (404) unless TestInbox is set, and never answers for
 // any other address, so it cannot reveal a real person's code.
 func (h *Handler) testInbox(ctx context.Context, req request) response {
 	email := req.QueryStringParameters["email"]
@@ -68,11 +73,15 @@ func (h *Handler) testInbox(ctx context.Context, req request) response {
 		return errorResponse(http.StatusNotFound, "not_found")
 	}
 	code, err := h.Store.GetTestCode(ctx, email, h.Now())
-	if errors.Is(err, store.ErrNotFound) {
-		return errorResponse(http.StatusNotFound, "not_found")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return internal(err)
 	}
+	notes, err := h.Store.GetTestNotes(ctx, email, h.Now())
 	if err != nil {
 		return internal(err)
 	}
-	return jsonResponse(http.StatusOK, map[string]string{"code": code})
+	if code == "" && len(notes) == 0 {
+		return errorResponse(http.StatusNotFound, "not_found")
+	}
+	return jsonResponse(http.StatusOK, testInboxView{Code: code, Notifications: notes})
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"time"
 )
 
 var (
@@ -52,7 +53,26 @@ type Profile struct {
 	EmailVerifiedAt      string   `dynamodbav:"emailVerifiedAt,omitempty"`
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	CreatedAt            string   `dynamodbav:"createdAt"`
+	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
 }
+
+// Lockout holds the server-side attempt counters on the profile, so reloading the page
+// cannot reset them (TLP-018).
+type Lockout struct {
+	// WrongUnlock counts wrong master passwords on the unlock screen in a row.
+	WrongUnlock int `dynamodbav:"wrongUnlock"`
+	// WrongUnlockIDs are the attempt ids already counted since the last reset, so a report
+	// sent again (its answer was lost) is not counted twice. At most MaxWrongUnlocks long.
+	WrongUnlockIDs []string `dynamodbav:"wrongUnlockIds,omitempty"`
+	// LastReset is the id of the last reset applied (ResetWrongUnlock). A portal names the last
+	// reset it knows with each failure, so a failure sent before a newer reset is not counted
+	// against the allowance that reset started.
+	LastReset string `dynamodbav:"lastReset,omitempty"`
+}
+
+// ErrStaleReset: a wrong-unlock report names a reset other than the last one applied, so it
+// was not counted (AddWrongUnlock).
+var ErrStaleReset = errors.New("stale reset")
 
 // Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
 type Item struct {
@@ -133,6 +153,31 @@ type Store interface {
 	// DeleteItem deletes an item that is in Trash and leaves a GONE#<id> record stamped at, so
 	// sync tells other sessions (it expires after GoneTTL); ErrNotFound if not in Trash.
 	DeleteItem(ctx context.Context, userID, itemID, at string) error
+
+	// AddWrongUnlock adds one to lockout.wrongUnlock on a set-up profile for a new attempt id
+	// and returns the new count (TLP-018). An id already counted since the last reset changes
+	// nothing and returns the current count. ErrNotFound if the vault is not set up. With since
+	// (the last reset the portal knows, "" for none), ErrStaleReset and nothing counted when
+	// that is not lockout.lastReset: the failure came before a reset the server has applied.
+	AddWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error)
+	// ResetWrongUnlock sets lockout.wrongUnlock to 0 for a right master password, named by its
+	// reset id. A reset id already applied changes nothing, so a reset sent again because its
+	// answer was lost cannot clear failures counted after it. The id is kept until
+	// at + UnlockResetTTL. A profile without a count gets one at 0 with the reset as its
+	// lastReset.
+	ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error
+	// EndWrongUnlocks resets the count and deletes the session together, all or nothing:
+	// the 5th wrong unlock (TLP-018). ErrNotFound, with nothing changed, when the session is
+	// already gone (another request ended it) or there is no profile. With gen (the reset
+	// generation the 5th failure was counted in, "" for none) the count is reset only while
+	// lockout.lastReset is still gen; otherwise the session is deleted alone, so failures
+	// counted after a newer right password stay.
+	EndWrongUnlocks(ctx context.Context, userID, sessionID string, gen *string) error
+	// ClearWrongUnlocksFrom sets the count to 0 only while it is still at least seen, the
+	// count a request saw when its session turned out to be ended already. A count that was
+	// reset since and has grown again from other sessions' failures stays, and so does one in
+	// a reset generation other than gen (when given).
+	ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int, gen *string) error
 
 	// CreateSession stores a new session; ErrExists if that session id is already recorded.
 	CreateSession(ctx context.Context, userID string, s Session) error

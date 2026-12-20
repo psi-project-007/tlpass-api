@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 )
 
 // DynamoAPI is the part of the DynamoDB client the store uses.
@@ -225,6 +227,246 @@ func (d *Dynamo) UpdateSettings(ctx context.Context, userID string, s Settings) 
 		return ErrNotFound
 	}
 	return err
+}
+
+// AddWrongUnlock is one atomic SET ... + 1 on lockout.wrongUnlock that also appends the attempt
+// id, on condition the id is not there yet, so parallel calls each count and a resent report
+// does not. A profile from before TLP-018 has no lockout map, and DynamoDB refuses a nested
+// path under a missing map, so the first call creates the map and tries again.
+func (d *Dynamo) AddWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error) {
+	n, err := d.addWrongUnlock(ctx, userID, attempt, since)
+	if isValidation(err) {
+		_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:           &d.Table,
+			Key:                 key(userPK(userID), profileSK),
+			UpdateExpression:    aws.String("SET lockout = :empty"),
+			ConditionExpression: aws.String("attribute_exists(slots.master) AND attribute_not_exists(lockout)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":empty": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{}},
+			},
+		})
+		if err != nil && !isConditionFailed(err) {
+			return 0, err
+		}
+		n, err = d.addWrongUnlock(ctx, userID, attempt, since)
+	}
+	return n, err
+}
+
+func (d *Dynamo) addWrongUnlock(ctx context.Context, userID, attempt string, since *string) (int, error) {
+	id := &types.AttributeValueMemberS{Value: attempt}
+	cond := "attribute_exists(slots.master) AND NOT contains(lockout.wrongUnlockIds, :id)"
+	vals := map[string]types.AttributeValue{
+		":zero": &types.AttributeValueMemberN{Value: "0"},
+		":one":  &types.AttributeValueMemberN{Value: "1"},
+		":none": &types.AttributeValueMemberL{Value: []types.AttributeValue{}},
+		":ids":  &types.AttributeValueMemberL{Value: []types.AttributeValue{id}},
+		":id":   id,
+	}
+	switch {
+	case since == nil:
+	case *since == "":
+		cond += " AND attribute_not_exists(lockout.lastReset)"
+	default:
+		cond += " AND lockout.lastReset = :since"
+		vals[":since"] = &types.AttributeValueMemberS{Value: *since}
+	}
+	res, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("SET lockout.wrongUnlock = if_not_exists(lockout.wrongUnlock, :zero) + :one, " +
+			"lockout.wrongUnlockIds = list_append(if_not_exists(lockout.wrongUnlockIds, :none), :ids)"),
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeValues: vals,
+		ReturnValues:              types.ReturnValueUpdatedNew,
+	})
+	if isConditionFailed(err) {
+		// No vault, this attempt was counted already, or it names an older reset: answer with
+		// the count as it is.
+		var p Profile
+		if gerr := d.get(ctx, userPK(userID), profileSK, &p); gerr != nil && !errors.Is(gerr, ErrNotFound) {
+			return 0, gerr
+		}
+		switch {
+		case p.Slots.Master == "":
+			return 0, ErrNotFound
+		case slices.Contains(p.Lockout.WrongUnlockIDs, attempt):
+			return p.Lockout.WrongUnlock, nil
+		case since != nil && *since != p.Lockout.LastReset:
+			return p.Lockout.WrongUnlock, ErrStaleReset
+		}
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Lockout Lockout `dynamodbav:"lockout"`
+	}
+	if err := attributevalue.UnmarshalMap(res.Attributes, &out); err != nil {
+		return 0, err
+	}
+	return out.Lockout.WrongUnlock, nil
+}
+
+// UnlockResetTTL is how long an applied wrong-unlock reset id is remembered. The portal sends
+// a reset again only from the page that made it, before that page's next wrong password.
+const UnlockResetTTL = 24 * time.Hour
+
+// unlockResetPrefix starts the sort key of the record of an applied reset. It has no sync
+// index attributes and no ITEM# prefix, so entry lists and sync never see it.
+const unlockResetPrefix = "UNLOCKRESET#"
+
+// ResetWrongUnlock puts the reset's record, sets lockout.wrongUnlock to 0 and lockout.lastReset
+// to the reset in one transaction; a record that is already there means this reset was
+// applied before, and nothing changes. Other lockout counters stay. A profile without a
+// lockout map (made before TLP-018, or with no wrong unlock yet) gets one, holding the reset,
+// in the same transaction as the record, so a later failure that names it is counted.
+func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
+	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
+	if err != nil {
+		return err
+	}
+	marker := &types.Put{
+		TableName:           &d.Table,
+		Item:                withKey(map[string]types.AttributeValue{"ttl": ttl}, userPK(userID), unlockResetPrefix+reset),
+		ConditionExpression: aws.String("attribute_not_exists(PK)"),
+	}
+	// The map may appear between the tries (a wrong unlock creates it), hence the third.
+	for _, create := range []bool{false, true, false} {
+		err = d.resetWrongUnlock(ctx, marker, userID, reset, create)
+		if !errors.Is(err, errNoLockout) {
+			return err
+		}
+	}
+	// No profile: remember the reset only.
+	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: marker.TableName, Item: marker.Item, ConditionExpression: marker.ConditionExpression,
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
+}
+
+// errNoLockout: the profile update of resetWrongUnlock found no lockout map (create false), or
+// no profile or a map already there (create true).
+var errNoLockout = errors.New("no lockout map")
+
+func (d *Dynamo) resetWrongUnlock(ctx context.Context, marker *types.Put, userID, reset string, create bool) error {
+	update := &types.Update{
+		TableName:           &d.Table,
+		Key:                 key(userPK(userID), profileSK),
+		UpdateExpression:    aws.String("SET lockout.wrongUnlock = :zero, lockout.lastReset = :reset REMOVE lockout.wrongUnlockIds"),
+		ConditionExpression: aws.String("attribute_exists(lockout)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero": &types.AttributeValueMemberN{Value: "0"}, ":reset": &types.AttributeValueMemberS{Value: reset},
+		},
+	}
+	if create {
+		update.UpdateExpression = aws.String("SET lockout = :lockout")
+		update.ConditionExpression = aws.String("attribute_exists(PK) AND attribute_not_exists(lockout)")
+		update.ExpressionAttributeValues = map[string]types.AttributeValue{
+			":lockout": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{
+				"wrongUnlock": &types.AttributeValueMemberN{Value: "0"},
+				"lastReset":   &types.AttributeValueMemberS{Value: reset},
+			}},
+		}
+	}
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{{Put: marker}, {Update: update}},
+	})
+	var tce *types.TransactionCanceledException
+	if !errors.As(err, &tce) {
+		return err
+	}
+	reasons := tce.CancellationReasons
+	if len(reasons) == 2 && aws.ToString(reasons[0].Code) == "ConditionalCheckFailed" {
+		return nil // applied before
+	}
+	if len(reasons) == 2 && aws.ToString(reasons[1].Code) == "ConditionalCheckFailed" {
+		return errNoLockout
+	}
+	return err
+}
+
+// ClearWrongUnlocksFrom is one conditional update: lockout.wrongUnlock >= seen, and the reset
+// generation is still gen when gen is given.
+func (d *Dynamo) ClearWrongUnlocksFrom(ctx context.Context, userID string, seen int, gen *string) error {
+	cond, vals := generationCond("lockout.wrongUnlock >= :seen", gen)
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	vals[":seen"] = &types.AttributeValueMemberN{Value: strconv.Itoa(seen)}
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &d.Table,
+		Key:                       key(userPK(userID), profileSK),
+		UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeValues: vals,
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
+}
+
+// generationCond adds to cond that lockout.lastReset is gen ("" for none); a nil gen adds
+// nothing.
+func generationCond(cond string, gen *string) (string, map[string]types.AttributeValue) {
+	vals := map[string]types.AttributeValue{}
+	switch {
+	case gen == nil:
+	case *gen == "":
+		cond += " AND attribute_not_exists(lockout.lastReset)"
+	default:
+		cond += " AND lockout.lastReset = :gen"
+		vals[":gen"] = &types.AttributeValueMemberS{Value: *gen}
+	}
+	return cond, vals
+}
+
+// EndWrongUnlocks resets lockout.wrongUnlock and deletes the session in one transaction, so a
+// failure leaves both as they were and a retry still ends the session. When the reset
+// generation is no longer gen (a right password elsewhere reset the count, which may have
+// grown again since), the session is deleted alone and the count stays.
+func (d *Dynamo) EndWrongUnlocks(ctx context.Context, userID, sessionID string, gen *string) error {
+	cond, vals := generationCond("attribute_exists(lockout)", gen)
+	vals[":zero"] = &types.AttributeValueMemberN{Value: "0"}
+	session := &types.Delete{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), sessionPrefix+sessionID),
+		// Only the request that finds the session ends it, so only one sends the notice.
+		ConditionExpression: aws.String("attribute_exists(PK)"),
+	}
+	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Update: &types.Update{
+				TableName:                 &d.Table,
+				Key:                       key(userPK(userID), profileSK),
+				UpdateExpression:          aws.String("SET lockout.wrongUnlock = :zero REMOVE lockout.wrongUnlockIds"),
+				ConditionExpression:       aws.String(cond),
+				ExpressionAttributeValues: vals,
+			}},
+			{Delete: session},
+		},
+	})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && gen != nil && len(tce.CancellationReasons) == 2 &&
+		aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" &&
+		aws.ToString(tce.CancellationReasons[1].Code) != "ConditionalCheckFailed" {
+		_, err = d.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+			TableName: session.TableName, Key: session.Key, ConditionExpression: session.ConditionExpression,
+		})
+	}
+	if isConditionFailed(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// isValidation is DynamoDB's ValidationException, which a nested path under a missing map gets.
+func isValidation(err error) bool {
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "ValidationException"
 }
 
 func itemFrom(av map[string]types.AttributeValue) (Item, error) {
