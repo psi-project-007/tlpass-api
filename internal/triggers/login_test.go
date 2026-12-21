@@ -150,7 +150,7 @@ func TestFourFailuresThenSuccessDoesNotLock(t *testing.T) {
 		t.Fatal("the right 5th attempt was refused")
 	}
 	success(t, h, email)
-	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l != (store.LoginLockout{}) {
+	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l.Attempts != 0 || len(l.Failures) != 0 || l.LockedUntil != "" || l.CaptchaRequired {
 		t.Fatalf("after the success %+v", l)
 	}
 	for i := 1; i < lockout.Limit; i++ {

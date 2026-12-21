@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // TestLoginLockoutContract: the sign-in count works on a sign-up record without a lockout
@@ -31,7 +32,7 @@ func TestLoginLockoutContract(t *testing.T) {
 			if err := s.CreateSignup(ctx, "l1", "le1", t0, Verification{}); err != nil {
 				t.Fatal(err)
 			}
-			if l, err := s.GetLoginLockout(ctx, "l1"); err != nil || l != (LoginLockout{}) {
+			if l, err := s.GetLoginLockout(ctx, "l1"); err != nil || l.Attempts != 0 || len(l.Failures) != 0 || l.LockedUntil != "" || l.CaptchaRequired {
 				t.Fatalf("fresh %+v %v", l, err)
 			}
 			for want := 1; want <= 6; want++ {
@@ -39,7 +40,7 @@ func TestLoginLockoutContract(t *testing.T) {
 					t.Fatalf("count %d: %d %v", want, n, err)
 				}
 			}
-			// The window began at t0: an attempt 15 minutes later starts a new one.
+			// All six were at t0: 15 minutes later they have left the window.
 			if n, err := s.CountLogin(ctx, "l1", "2026-12-18T10:15:00Z", t0); err != nil || n != 1 {
 				t.Fatalf("new window: %d %v", n, err)
 			}
@@ -56,7 +57,7 @@ func TestLoginLockoutContract(t *testing.T) {
 				t.Fatal("a second attempt started the same lock")
 			}
 			l, _ := s.GetLoginLockout(ctx, "l1")
-			if l.LockedUntil != until || !l.CaptchaRequired || l.Attempts != 0 || l.Window != "" {
+			if l.LockedUntil != until || !l.CaptchaRequired || l.Attempts != 0 || len(l.Failures) != 0 {
 				t.Fatalf("locked %+v", l)
 			}
 			if _, err := s.CountLogin(ctx, "l1", "2026-12-18T10:15:59Z", before); !errors.Is(err, ErrLocked) {
@@ -101,6 +102,39 @@ func TestLoginLockoutContract(t *testing.T) {
 			}
 			if p, _ := s.GetProfile(ctx, "l1"); p.Lockout.WrongUnlock != 1 {
 				t.Fatalf("wrong-unlock count %+v", p.Lockout)
+			}
+		})
+	}
+}
+
+// TestLoginWindowSlides: the count is the failures of the last 15 minutes, not of a window
+// fixed at the first one. Failures at minutes 0, 10, 11, 12, 16 and 17 count 1, 2, 3, 4, 4
+// (minute 0 has left) and 5 (TPASS-139 AC2, review of api #20).
+func TestLoginWindowSlides(t *testing.T) {
+	ctx := context.Background()
+	at := func(min int) string { return time.Date(2026, 12, 18, 10, min, 0, 0, time.UTC).Format(time.RFC3339) }
+	from := func(min int) string {
+		return time.Date(2026, 12, 18, 10, min, 0, 0, time.UTC).Add(-15 * time.Minute).Format(time.RFC3339)
+	}
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			if err := s.CreateSignup(ctx, "w1", "we1", at(0), Verification{}); err != nil {
+				t.Fatal(err)
+			}
+			for i, c := range []struct{ min, want int }{{0, 1}, {10, 2}, {11, 3}, {12, 4}, {16, 4}, {17, 5}} {
+				if n, err := s.CountLogin(ctx, "w1", at(c.min), from(c.min)); err != nil || n != c.want {
+					t.Fatalf("failure %d at minute %d: %d %v, want %d", i+1, c.min, n, err, c.want)
+				}
+			}
+			if l, _ := s.GetLoginLockout(ctx, "w1"); len(l.Failures) != 5 || l.Failures[0] != at(10) {
+				t.Fatalf("failures %v", l.Failures)
+			}
+			// A successful sign-in empties the window.
+			if err := s.ResetLogins(ctx, "w1"); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := s.CountLogin(ctx, "w1", at(18), from(18)); err != nil || n != 1 {
+				t.Fatalf("after reset: %d %v", n, err)
 			}
 		})
 	}

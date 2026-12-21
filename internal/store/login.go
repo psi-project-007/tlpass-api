@@ -17,9 +17,12 @@ var ErrLocked = errors.New("login locked")
 // PROFILE record next to the wrong-unlock count (TLP-005). Times are RFC 3339 in UTC,
 // to the second, so they compare as strings.
 type LoginLockout struct {
-	// Attempts counts sign-in attempts since Window began without a successful sign-in.
-	Attempts int    `dynamodbav:"loginAttempts,omitempty"`
-	Window   string `dynamodbav:"loginWindow,omitempty"`
+	// Failures holds the times of the wrong passwords inside the sliding window, oldest
+	// first, since the last successful sign-in or lock; Attempts is their number.
+	Failures []string `dynamodbav:"loginFailures,omitempty"`
+	Attempts int      `dynamodbav:"loginAttempts,omitempty"`
+	// Seq changes on every write of the count, so concurrent counts take turns.
+	Seq int `dynamodbav:"loginSeq,omitempty"`
 	// LockedUntil is when the current lock ends; sign-in is refused before then.
 	LockedUntil string `dynamodbav:"lockedUntil,omitempty"`
 	// CaptchaRequired asks for a passed human check before the next sign-in.
@@ -32,9 +35,9 @@ type LoginStore interface {
 	// GetLoginLockout reads the state with a strongly consistent read; ErrNotFound when the
 	// account has no record.
 	GetLoginLockout(ctx context.Context, userID string) (LoginLockout, error)
-	// CountLogin counts one attempt at now: one more inside a window that began after
-	// windowFrom, or a new window at now with a count of 1. It returns the count after the
-	// attempt. ErrLocked, with nothing counted, while a lock runs past now.
+	// CountLogin counts one failure at now in a sliding window: failures at or before
+	// windowFrom are dropped, so the result is the number of failures after windowFrom,
+	// this one included. ErrLocked, with nothing counted, while a lock runs past now.
 	CountLogin(ctx context.Context, userID, now, windowFrom string) (int, error)
 	// StartLoginLock locks sign-in until until, asks for a human check and clears the
 	// count, only while the count is above limit and no lock runs past now. started is
@@ -46,6 +49,18 @@ type LoginStore interface {
 	PassLoginCheck(ctx context.Context, userID, lockedUntil string) (cleared bool, err error)
 	// ResetLogins clears the count after a successful sign-in. The human-check flag stays.
 	ResetLogins(ctx context.Context, userID string) error
+}
+
+// recentFailures keeps the failure times after windowFrom (RFC 3339, so they compare as
+// strings), in a new slice.
+func recentFailures(times []string, windowFrom string) []string {
+	out := make([]string, 0, len(times)+1)
+	for _, t := range times {
+		if t > windowFrom {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // ---- Memory ----
@@ -75,11 +90,9 @@ func (m *Memory) CountLogin(_ context.Context, userID, now, windowFrom string) (
 	if l.LockedUntil > now {
 		return 0, ErrLocked
 	}
-	if l.Window != "" && l.Window > windowFrom {
-		l.Attempts++
-	} else {
-		l.Attempts, l.Window = 1, now
-	}
+	l.Failures = append(recentFailures(l.Failures, windowFrom), now)
+	l.Attempts = len(l.Failures)
+	l.Seq++
 	m.logins[userID] = l
 	return l.Attempts, nil
 }
@@ -91,7 +104,7 @@ func (m *Memory) StartLoginLock(_ context.Context, userID, now, until string, li
 	if !m.hasAccount(userID) || l.Attempts <= limit || l.LockedUntil > now {
 		return false, nil
 	}
-	m.logins[userID] = LoginLockout{LockedUntil: until, CaptchaRequired: true}
+	m.logins[userID] = LoginLockout{LockedUntil: until, CaptchaRequired: true, Seq: l.Seq + 1}
 	return true, nil
 }
 
@@ -111,7 +124,8 @@ func (m *Memory) ResetLogins(_ context.Context, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if l, ok := m.logins[userID]; ok {
-		l.Attempts, l.Window = 0, ""
+		l.Attempts, l.Failures = 0, nil
+		l.Seq++
 		m.logins[userID] = l
 	}
 	return nil
@@ -169,49 +183,9 @@ func (d *Dynamo) ensureLockoutMap(ctx context.Context, userID string) error {
 }
 
 func (d *Dynamo) CountLogin(ctx context.Context, userID, now, windowFrom string) (int, error) {
-	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
-	one := &types.AttributeValueMemberN{Value: "1"}
-	tries := []*dynamodb.UpdateItemInput{
-		{ // inside a running window
-			UpdateExpression: aws.String("SET lockout.loginAttempts = lockout.loginAttempts + :one"),
-			ConditionExpression: aws.String("attribute_exists(lockout.loginAttempts) AND lockout.loginWindow > :from AND " +
-				notLocked),
-			ExpressionAttributeValues: map[string]types.AttributeValue{":one": one, ":from": str(windowFrom), ":now": str(now)},
-		},
-		{ // no window yet, or it has passed: a new one begins with this attempt
-			UpdateExpression: aws.String("SET lockout.loginAttempts = :one, lockout.loginWindow = :now"),
-			ConditionExpression: aws.String("attribute_exists(PK) AND (attribute_not_exists(lockout.loginWindow) OR " +
-				"lockout.loginWindow <= :from) AND " + notLocked),
-			ExpressionAttributeValues: map[string]types.AttributeValue{":one": one, ":from": str(windowFrom), ":now": str(now)},
-		},
-	}
-	// Two attempts racing over a new window: the loser of the second form finds the
-	// window running on its next turn.
-	for turn := 0; turn < 3; turn++ {
-		for _, in := range tries {
-			in.TableName, in.Key = &d.Table, key(userPK(userID), profileSK)
-			in.ReturnValues = types.ReturnValueUpdatedNew
-			res, err := d.DB.UpdateItem(ctx, in)
-			if isValidation(err) {
-				if err := d.ensureLockoutMap(ctx, userID); err != nil {
-					return 0, err
-				}
-				res, err = d.DB.UpdateItem(ctx, in)
-			}
-			if isConditionFailed(err) {
-				continue
-			}
-			if err != nil {
-				return 0, err
-			}
-			var out struct {
-				Lockout LoginLockout `dynamodbav:"lockout"`
-			}
-			if err := attributevalue.UnmarshalMap(res.Attributes, &out); err != nil {
-				return 0, err
-			}
-			return out.Lockout.Attempts, nil
-		}
+	// Read, drop the failures that left the window, add this one and write back only if no
+	// other write of the count came between (loginSeq). A lost race reads again.
+	for turn := 0; turn < 5; turn++ {
 		l, err := d.GetLoginLockout(ctx, userID)
 		if err != nil {
 			return 0, err
@@ -219,13 +193,46 @@ func (d *Dynamo) CountLogin(ctx context.Context, userID, now, windowFrom string)
 		if l.LockedUntil > now {
 			return 0, ErrLocked
 		}
+		failures := append(recentFailures(l.Failures, windowFrom), now)
+		vals, err := attributevalue.MarshalMap(map[string]any{
+			":failures": failures, ":n": len(failures), ":seq": l.Seq, ":next": l.Seq + 1, ":now": now,
+		})
+		if err != nil {
+			return 0, err
+		}
+		seq := "lockout.loginSeq = :seq"
+		if l.Seq == 0 {
+			seq = "(attribute_not_exists(lockout.loginSeq) OR lockout.loginSeq = :seq)"
+		}
+		in := &dynamodb.UpdateItemInput{
+			TableName: &d.Table,
+			Key:       key(userPK(userID), profileSK),
+			UpdateExpression: aws.String("SET lockout.loginFailures = :failures, lockout.loginAttempts = :n, " +
+				"lockout.loginSeq = :next"),
+			ConditionExpression:       aws.String("attribute_exists(PK) AND " + seq + " AND " + notLocked),
+			ExpressionAttributeValues: vals,
+		}
+		_, err = d.DB.UpdateItem(ctx, in)
+		if isValidation(err) {
+			if err := d.ensureLockoutMap(ctx, userID); err != nil {
+				return 0, err
+			}
+			_, err = d.DB.UpdateItem(ctx, in)
+		}
+		if isConditionFailed(err) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		return len(failures), nil
 	}
 	return 0, errors.New("login count: too many concurrent attempts")
 }
 
 func (d *Dynamo) StartLoginLock(ctx context.Context, userID, now, until string, limit int) (bool, error) {
 	vals, err := attributevalue.MarshalMap(map[string]any{
-		":until": until, ":now": now, ":yes": true, ":zero": 0, ":limit": limit,
+		":until": until, ":now": now, ":yes": true, ":zero": 0, ":one": 1, ":limit": limit,
 	})
 	if err != nil {
 		return false, err
@@ -234,7 +241,8 @@ func (d *Dynamo) StartLoginLock(ctx context.Context, userID, now, until string, 
 		TableName: &d.Table,
 		Key:       key(userPK(userID), profileSK),
 		UpdateExpression: aws.String("SET lockout.lockedUntil = :until, lockout.captchaRequired = :yes, " +
-			"lockout.loginAttempts = :zero REMOVE lockout.loginWindow"),
+			"lockout.loginAttempts = :zero, lockout.loginSeq = if_not_exists(lockout.loginSeq, :zero) + :one " +
+			"REMOVE lockout.loginFailures"),
 		ConditionExpression:       aws.String("lockout.loginAttempts > :limit AND " + notLocked),
 		ExpressionAttributeValues: vals,
 	})
@@ -276,5 +284,19 @@ func (d *Dynamo) PassLoginCheck(ctx context.Context, userID, lockedUntil string)
 }
 
 func (d *Dynamo) ResetLogins(ctx context.Context, userID string) error {
-	return d.removeLockout(ctx, userID, "REMOVE lockout.loginAttempts, lockout.loginWindow")
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: &d.Table,
+		Key:       key(userPK(userID), profileSK),
+		UpdateExpression: aws.String("SET lockout.loginSeq = if_not_exists(lockout.loginSeq, :zero) + :one " +
+			"REMOVE lockout.loginAttempts, lockout.loginFailures"),
+		ConditionExpression: aws.String("attribute_exists(lockout)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":zero": &types.AttributeValueMemberN{Value: "0"},
+			":one":  &types.AttributeValueMemberN{Value: "1"},
+		},
+	})
+	if isConditionFailed(err) {
+		return nil
+	}
+	return err
 }
