@@ -73,24 +73,34 @@ func success(t *testing.T, h *Handler, email string) {
 	}
 }
 
-// TPASS-139 AC1, AC2: five attempts without a success are let through to the password
-// check; the next one starts a 15-minute lock, sends one email and is refused, and every
-// attempt during the lock is refused with the same error, even one that would succeed.
-func TestSixthAttemptLocksForFifteenMinutes(t *testing.T) {
+// TPASS-139 AC1, AC2 (api #20 review): the 5th attempt in 15 minutes without a success sets
+// lockedUntil = now + 15 minutes and the human check, and sends one email, at once, with
+// no further request. It goes on to the password check; every attempt after it during the
+// lock is refused with the same error, even one that would succeed.
+func TestFifthAttemptLocksForFifteenMinutes(t *testing.T) {
 	const email = "lock@example.test"
 	h, mem, clock, _ := lockHandler(t, email)
-	for i := 1; i <= LoginLimit; i++ {
+	for i := 1; i < LoginLimit; i++ {
 		if !attempt(t, h, email, "") {
 			t.Fatalf("attempt %d refused", i)
 		}
 		*clock = clock.Add(time.Minute)
 	}
-	if attempt(t, h, email, "") {
-		t.Fatal("attempt after 5 failures was let through")
+	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l.LockedUntil != "" || l.CaptchaRequired {
+		t.Fatalf("locked after 4 attempts: %+v", l)
 	}
+	fifth := *clock
+	if !attempt(t, h, email, "") {
+		t.Fatal("the 5th attempt was not let through to the password check")
+	}
+	// Read before any other request, with the clock where the 5th attempt left it.
 	l, _ := mem.GetLoginLockout(context.Background(), lockUser)
-	if want := clock.Add(LoginLock).Format(time.RFC3339); l.LockedUntil != want || !l.CaptchaRequired {
+	if want := fifth.Add(LoginLock).Format(time.RFC3339); l.LockedUntil != want || !l.CaptchaRequired {
 		t.Fatalf("lockout %+v, want lockedUntil %s", l, want)
+	}
+	notes, _ := mem.GetTestNotes(context.Background(), email, *clock)
+	if len(notes) != 1 || notes[0] != lockSubject {
+		t.Fatalf("lock emails after the 5th attempt %q", notes)
 	}
 	for i := 0; i < 3; i++ {
 		*clock = clock.Add(4 * time.Minute)
@@ -98,9 +108,31 @@ func TestSixthAttemptLocksForFifteenMinutes(t *testing.T) {
 			t.Fatal("attempt during the lock was let through")
 		}
 	}
-	notes, _ := mem.GetTestNotes(context.Background(), email, *clock)
-	if len(notes) != 1 || notes[0] != lockSubject {
+	if l2, _ := mem.GetLoginLockout(context.Background(), lockUser); l2.LockedUntil != l.LockedUntil {
+		t.Fatalf("a later attempt moved the lock: %+v", l2)
+	}
+	notes, _ = mem.GetTestNotes(context.Background(), email, *clock)
+	if len(notes) != 1 {
 		t.Fatalf("lock emails %q", notes)
+	}
+}
+
+// The 5th attempt that succeeds (its post-authentication runs) ends the lock it started and
+// its human check; the next sign-in needs neither. Its lock email has gone out.
+func TestFifthAttemptThatSucceedsEndsTheLock(t *testing.T) {
+	const email = "fifth@example.test"
+	h, mem, _, _ := lockHandler(t, email)
+	for i := 1; i <= LoginLimit; i++ {
+		if !attempt(t, h, email, "") {
+			t.Fatalf("attempt %d refused", i)
+		}
+	}
+	success(t, h, email)
+	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l != (store.LoginLockout{}) {
+		t.Fatalf("after the 5th succeeded %+v", l)
+	}
+	if !attempt(t, h, email, "") {
+		t.Fatal("the next sign-in was refused")
 	}
 }
 
@@ -167,8 +199,8 @@ func TestSlowCheckDoesNotClearANewerLock(t *testing.T) {
 	}
 }
 
-// TPASS-27 AC5: a successful sign-in clears the count: 4 failures, 1 success, then
-// 4 more failures and a 5th do not lock.
+// TPASS-27 AC5: a successful sign-in clears the count: 4 failures, 1 success (the 5th
+// attempt, which started a lock and sent its email), then 4 more failures do not lock.
 func TestSuccessResetsTheCount(t *testing.T) {
 	const email = "reset@example.test"
 	h, mem, _, _ := lockHandler(t, email)
@@ -179,12 +211,12 @@ func TestSuccessResetsTheCount(t *testing.T) {
 		t.Fatal("5th attempt refused")
 	}
 	success(t, h, email)
-	for i := 1; i <= LoginLimit; i++ {
+	for i := 1; i < LoginLimit; i++ {
 		if !attempt(t, h, email, "") {
 			t.Fatalf("attempt %d after the success refused", i)
 		}
 	}
-	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l.LockedUntil != "" || l.Attempts != LoginLimit {
+	if l, _ := mem.GetLoginLockout(context.Background(), lockUser); l.LockedUntil != "" || l.Attempts != LoginLimit-1 {
 		t.Fatalf("lockout %+v", l)
 	}
 }

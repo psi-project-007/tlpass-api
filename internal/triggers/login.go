@@ -11,10 +11,13 @@ import (
 	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
 
-// Sign-in lockout (TLP-005): after LoginLimit attempts without a successful sign-in inside
-// LoginWindow, the next attempt starts a lock of LoginLock and sends one email. Attempts
-// are counted before Cognito checks the password; a successful sign-in clears the count,
-// so what is left counts failures.
+// Sign-in lockout (TLP-005): the LoginLimit-th attempt without a successful sign-in inside
+// LoginWindow starts a lock of LoginLock, asks for a human check and sends one email. The
+// pre-authentication trigger runs before Cognito checks the password and is never told how
+// an attempt ended, so it counts attempts: a successful sign-in clears the count, so what is
+// left counts failures. The attempt that starts the lock still goes on to the password check;
+// if it succeeds, the post-authentication trigger ends the lock (DEC: lock early, undo on
+// success), and only its lock email has gone out.
 const (
 	LoginLimit  = 5
 	LoginWindow = 15 * time.Minute
@@ -39,8 +42,10 @@ type HumanCheck interface {
 // The lock email (TLP-005 AC2). It names no address and no device.
 const (
 	lockSubject = "Your TLPass account is locked for 15 minutes"
-	lockText    = "There were 5 attempts to log in to your TLPass account without success, so logins are " +
-		"paused for 15 minutes. After that, a short human check comes before the next attempt.\n\n" +
+	lockText    = "There were 5 attempts in a row to log in to your TLPass account, the first 4 without success, " +
+		"so logins are paused for 15 minutes. If the 5th was you and it worked, you can ignore this email: " +
+		"the pause ended when you logged in. Otherwise, after 15 minutes a short human check comes before " +
+		"the next attempt.\n\n" +
 		"If this was not you, nothing in your vault was opened: it stays encrypted with your master password."
 )
 
@@ -56,7 +61,8 @@ type authEvent struct {
 func refuse() error { return errors.New(HumanCheckRequired) }
 
 // preAuthentication refuses while a lock runs, asks for a passed human check after a lock,
-// counts the attempt and starts a lock once the count is above LoginLimit.
+// counts the attempt and starts a lock when the count reaches LoginLimit. That attempt goes
+// on to the password check; every later one is refused until the lock ends.
 func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev authEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -99,10 +105,10 @@ func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (j
 	if err != nil {
 		return nil, err
 	}
-	if n <= LoginLimit {
+	if n < LoginLimit {
 		return raw, nil
 	}
-	started, err := h.Store.StartLoginLock(ctx, user, at, now.Add(LoginLock).Format(time.RFC3339), LoginLimit)
+	started, err := h.Store.StartLoginLock(ctx, user, at, now.Add(LoginLock).Format(time.RFC3339), LoginLimit-1)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +117,7 @@ func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (j
 		if err := h.notify(ctx, ev.Request.UserAttributes["email"], lockSubject, lockText); err != nil {
 			slog.Error("lock email not sent", "err", err)
 		}
+		return raw, nil // the 5th attempt itself is checked; a success ends the lock
 	}
 	return nil, refuse()
 }
@@ -127,8 +134,10 @@ func (h *Handler) humanCheckPassed(ctx context.Context, token string) bool {
 	return ok
 }
 
-// postAuthentication clears the count after a successful sign-in (TLP-005 AC5). A failed
-// write is logged and the sign-in still finishes.
+// postAuthentication clears the count after a successful sign-in (TLP-005 AC5), and ends a
+// lock with its human check: the only attempt let through once a lock has started is the
+// one that started it, and it has just passed the password check. A failed write is logged
+// and the sign-in still finishes.
 func (h *Handler) postAuthentication(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev authEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {

@@ -44,7 +44,8 @@ type LoginStore interface {
 	// it was asked for is still the latest one: lockedUntil is the end of that lock as read
 	// before the check. cleared is false when a newer lock has set the flag again since.
 	PassLoginCheck(ctx context.Context, userID, lockedUntil string) (cleared bool, err error)
-	// ResetLogins clears the count after a successful sign-in. The human-check flag stays.
+	// ResetLogins clears the count after a successful sign-in, and a lock with its
+	// human-check flag (the sign-in that started the lock succeeded).
 	ResetLogins(ctx context.Context, userID string) error
 }
 
@@ -110,9 +111,8 @@ func (m *Memory) PassLoginCheck(_ context.Context, userID, lockedUntil string) (
 func (m *Memory) ResetLogins(_ context.Context, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l, ok := m.logins[userID]; ok {
-		l.Attempts, l.Window = 0, ""
-		m.logins[userID] = l
+	if _, ok := m.logins[userID]; ok {
+		m.logins[userID] = LoginLockout{}
 	}
 	return nil
 }
@@ -276,5 +276,6 @@ func (d *Dynamo) PassLoginCheck(ctx context.Context, userID, lockedUntil string)
 }
 
 func (d *Dynamo) ResetLogins(ctx context.Context, userID string) error {
-	return d.removeLockout(ctx, userID, "REMOVE lockout.loginAttempts, lockout.loginWindow")
+	return d.removeLockout(ctx, userID,
+		"REMOVE lockout.loginAttempts, lockout.loginWindow, lockout.lockedUntil, lockout.captchaRequired")
 }
