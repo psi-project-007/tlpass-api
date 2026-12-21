@@ -15,6 +15,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/psi-project-007/tlpass-api/internal/api"
+	"github.com/psi-project-007/tlpass-api/internal/lockout"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/triggers"
 )
@@ -143,6 +144,26 @@ func main() {
 			w.WriteHeader(http.StatusNoContent)
 		})
 	}
+
+	// POST /local/failed is the local stand-in for the sign-in proxy seeing Cognito refuse a
+	// password (DEC-037): the offline login reports each wrong password here, and the 5th
+	// starts the lock and puts the email in the test inbox.
+	http.HandleFunc("/local/failed", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Email string `json:"email"`
+		}
+		if !localPost(w, r, *origin, &body) {
+			return
+		}
+		notify := func(ctx context.Context, email, subject, _ string) error {
+			return mem.PutTestNote(ctx, email, subject, time.Now())
+		}
+		if _, err := lockout.Failed(r.Context(), mem, time.Now(), localUser(body.Email), body.Email, notify); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	// POST /local/end-login-lock moves a running sign-in lock's end into the past, the local
 	// stand-in for backdating lockout.lockedUntil on the dev table (TLP-005 AC4).

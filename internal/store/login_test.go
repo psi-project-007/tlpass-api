@@ -8,8 +8,7 @@ import (
 
 // TestLoginLockoutContract: the sign-in count works on a sign-up record without a lockout
 // map, a window runs 15 minutes, only one attempt starts a lock, a lock refuses counting
-// until it ends, a passed check clears only its own lock's flag, and a successful sign-in
-// clears the count, the lock and the flag (TPASS-139).
+// until it ends, and the check flag and count clear separately (TPASS-139).
 func TestLoginLockoutContract(t *testing.T) {
 	ctx := context.Background()
 	const (
@@ -67,6 +66,12 @@ func TestLoginLockoutContract(t *testing.T) {
 			if n, err := s.CountLogin(ctx, "l1", until, before); err != nil || n != 1 {
 				t.Fatalf("count after the lock: %d %v", n, err)
 			}
+			if err := s.ResetLogins(ctx, "l1"); err != nil {
+				t.Fatal(err)
+			}
+			if l, _ := s.GetLoginLockout(ctx, "l1"); l.Attempts != 0 || !l.CaptchaRequired || l.LockedUntil != until {
+				t.Fatalf("after reset %+v", l)
+			}
 			// A check passed against an older lock leaves the flag of the current one.
 			if cleared, err := s.PassLoginCheck(ctx, "l1", "2026-12-18T09:00:00Z"); err != nil || cleared {
 				t.Fatalf("check for an older lock: %v %v", cleared, err)
@@ -82,17 +87,6 @@ func TestLoginLockoutContract(t *testing.T) {
 			}
 			if l, _ := s.GetLoginLockout(ctx, "l1"); l.CaptchaRequired {
 				t.Fatalf("after check %+v", l)
-			}
-			// A successful sign-in clears the count and ends a lock with its check flag: the
-			// attempt that started a lock goes on to the password check, and it succeeded.
-			if _, err := s.StartLoginLock(ctx, "l1", "2026-12-18T10:20:00Z", "2026-12-18T10:35:00Z", -1); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.ResetLogins(ctx, "l1"); err != nil {
-				t.Fatal(err)
-			}
-			if l, _ := s.GetLoginLockout(ctx, "l1"); l != (LoginLockout{}) {
-				t.Fatalf("after reset %+v", l)
 			}
 			// The wrong-unlock count in the same map is untouched.
 			if err := s.CreateProfile(ctx, "l1", "le1", Profile{KDF: DefaultKDF, Slots: Slots{Master: "m", Recovery: "r"},

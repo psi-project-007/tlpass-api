@@ -27,6 +27,10 @@ func main() {
 		Mail: mail.FromEnv(ssm.NewFromConfig(cfg), os.Getenv("BREVO_KEY_PARAM"), os.Getenv("MAIL_FROM")),
 		// Only the dev stack sets TEST_MAILBOX=on (GET /test-inbox for .test addresses).
 		TestInbox: os.Getenv("TEST_MAILBOX") == "on",
+		// The sign-in proxy (DEC-037) forwards to the user pool endpoint of the Lambda's region.
+		ClientID:        os.Getenv("USER_POOL_CLIENT_ID"),
+		ClientSecret:    os.Getenv("USER_POOL_CLIENT_SECRET"),
+		CognitoEndpoint: "https://cognito-idp." + os.Getenv("AWS_REGION") + ".amazonaws.com/",
 	}
 	lambda.Start(h.Handle)
 }

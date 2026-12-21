@@ -194,6 +194,7 @@ type Store interface {
 
 	VerifyStore
 	LoginStore
+	SigninStore
 }
 
 // ErrConflict means another device saved a newer version first (TLP-028).

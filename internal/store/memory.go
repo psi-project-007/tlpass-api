@@ -24,6 +24,7 @@ type Memory struct {
 	testCodes map[string]testCode
 	testNotes map[string][]testNote
 	logins    map[string]LoginLockout
+	signins   map[string]signinEntry
 }
 
 // NewMemory returns an empty in-memory store.
@@ -40,6 +41,7 @@ func NewMemory() *Memory {
 		testCodes: map[string]testCode{},
 		testNotes: map[string][]testNote{},
 		logins:    map[string]LoginLockout{},
+		signins:   map[string]signinEntry{},
 	}
 }
 

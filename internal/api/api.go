@@ -34,6 +34,11 @@ type Handler struct {
 	// TestInbox turns on GET /test-inbox, which returns the last code sent to a reserved
 	// .test address. Only dev and local runs set it, never production.
 	TestInbox bool
+	// The sign-in proxy (POST /cognito, DEC-037): the app client's id and secret, and the
+	// Cognito user pool endpoint it forwards to. Unset, the route answers 404.
+	ClientID, ClientSecret, CognitoEndpoint string
+	// HTTP sends the proxied calls; nil uses a client with a 10-second timeout.
+	HTTP *http.Client
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -51,6 +56,7 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	"POST /verify-email":        (*Handler).verifyEmail,
 	"POST /verify-email/resend": (*Handler).resendCode,
 	"GET /test-inbox":           (*Handler).testInbox,
+	"POST /cognito":             (*Handler).cognito,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response

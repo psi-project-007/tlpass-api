@@ -11,18 +11,10 @@ import (
 	"github.com/psi-project-007/tlpass-api/internal/verify"
 )
 
-// Sign-in lockout (TLP-005): the LoginLimit-th attempt without a successful sign-in inside
-// LoginWindow starts a lock of LoginLock, asks for a human check and sends one email. The
-// pre-authentication trigger runs before Cognito checks the password and is never told how
-// an attempt ended, so it counts attempts: a successful sign-in clears the count, so what is
-// left counts failures. The attempt that starts the lock still goes on to the password check;
-// if it succeeds, the post-authentication trigger ends the lock (DEC: lock early, undo on
-// success), and only its lock email has gone out.
-const (
-	LoginLimit  = 5
-	LoginWindow = 15 * time.Minute
-	LoginLock   = 15 * time.Minute
-)
+// Sign-in lockout (TLP-005, DEC-037): the sign-in proxy (internal/api, POST /cognito) counts
+// wrong passwords and starts the lock (internal/lockout). The pre-authentication trigger only
+// refuses while a lock runs and asks for a passed human check after one; the
+// post-authentication trigger clears the count after a successful sign-in.
 
 // HumanCheckRequired is the one error the pre-authentication trigger refuses with, during a
 // lock and when a human check is missing or fails, so the reply never tells them apart.
@@ -39,16 +31,6 @@ type HumanCheck interface {
 	Verify(ctx context.Context, token string) (bool, error)
 }
 
-// The lock email (TLP-005 AC2). It names no address and no device.
-const (
-	lockSubject = "Your TLPass account is locked for 15 minutes"
-	lockText    = "There were 5 attempts in a row to log in to your TLPass account, the first 4 without success, " +
-		"so logins are paused for 15 minutes. If the 5th was you and it worked, you can ignore this email: " +
-		"the pause ended when you logged in. Otherwise, after 15 minutes a short human check comes before " +
-		"the next attempt.\n\n" +
-		"If this was not you, nothing in your vault was opened: it stays encrypted with your master password."
-)
-
 type authEvent struct {
 	UserName string `json:"userName"`
 	Request  struct {
@@ -60,9 +42,9 @@ type authEvent struct {
 
 func refuse() error { return errors.New(HumanCheckRequired) }
 
-// preAuthentication refuses while a lock runs, asks for a passed human check after a lock,
-// counts the attempt and starts a lock when the count reaches LoginLimit. That attempt goes
-// on to the password check; every later one is refused until the lock ends.
+// preAuthentication refuses while a lock runs and asks for a passed human check after one.
+// It counts nothing: it runs before Cognito checks the password, so it cannot tell a wrong
+// one (the sign-in proxy counts those).
 func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev authEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -98,28 +80,7 @@ func (h *Handler) preAuthentication(ctx context.Context, raw json.RawMessage) (j
 			return nil, refuse()
 		}
 	}
-	n, err := h.Store.CountLogin(ctx, user, at, now.Add(-LoginWindow).Format(time.RFC3339))
-	if errors.Is(err, store.ErrLocked) {
-		return nil, refuse()
-	}
-	if err != nil {
-		return nil, err
-	}
-	if n < LoginLimit {
-		return raw, nil
-	}
-	started, err := h.Store.StartLoginLock(ctx, user, at, now.Add(LoginLock).Format(time.RFC3339), LoginLimit-1)
-	if err != nil {
-		return nil, err
-	}
-	if started {
-		// Only the attempt that started the lock sends the email; a failed send still locks.
-		if err := h.notify(ctx, ev.Request.UserAttributes["email"], lockSubject, lockText); err != nil {
-			slog.Error("lock email not sent", "err", err)
-		}
-		return raw, nil // the 5th attempt itself is checked; a success ends the lock
-	}
-	return nil, refuse()
+	return raw, nil
 }
 
 func (h *Handler) humanCheckPassed(ctx context.Context, token string) bool {
@@ -134,10 +95,8 @@ func (h *Handler) humanCheckPassed(ctx context.Context, token string) bool {
 	return ok
 }
 
-// postAuthentication clears the count after a successful sign-in (TLP-005 AC5), and ends a
-// lock with its human check: the only attempt let through once a lock has started is the
-// one that started it, and it has just passed the password check. A failed write is logged
-// and the sign-in still finishes.
+// postAuthentication clears the count after a successful sign-in (TLP-005 AC5). A failed
+// write is logged and the sign-in still finishes.
 func (h *Handler) postAuthentication(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev authEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
