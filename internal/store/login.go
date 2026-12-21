@@ -252,20 +252,6 @@ func (d *Dynamo) StartLoginLock(ctx context.Context, userID, now, until string, 
 	return err == nil, err
 }
 
-// removeLockout removes nested lockout attributes; a record without the map is left as it is.
-func (d *Dynamo) removeLockout(ctx context.Context, userID, expr string) error {
-	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:           &d.Table,
-		Key:                 key(userPK(userID), profileSK),
-		UpdateExpression:    aws.String(expr),
-		ConditionExpression: aws.String("attribute_exists(lockout)"),
-	})
-	if isConditionFailed(err) {
-		return nil
-	}
-	return err
-}
-
 func (d *Dynamo) PassLoginCheck(ctx context.Context, userID, lockedUntil string) (bool, error) {
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:           &d.Table,
