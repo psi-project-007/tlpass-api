@@ -27,6 +27,12 @@ type PendingReset struct {
 	StartedAt       string `json:"startedAt" dynamodbav:"startedAt"`
 	CompletesAt     string `json:"completesAt" dynamodbav:"completesAt"`
 	CancelTokenHash string `json:"-" dynamodbav:"cancelTokenHash"`
+	// Unannounced: stored before its cancel email went out (so the link works as soon as it
+	// arrives) and not yet marked sent. A timer that finds it still set drops the reset
+	// instead of completing it: no reset completes without its email.
+	Unannounced bool `json:"-" dynamodbav:"unannounced,omitempty"`
+	// RetryTimer names the extra timer set after a failed completion; a cancel deletes it too.
+	RetryTimer string `json:"-" dynamodbav:"retryTimer,omitempty"`
 }
 
 // ResetState is part of the profile. RecoveryAttempts counts wrong recovery keys in a row;
@@ -51,6 +57,9 @@ type ResetStore interface {
 	// ClearPendingReset removes the pending reset only if it is still the one with this
 	// schedule name, so a cancel and the timer cannot both win; ErrNotFound otherwise.
 	ClearPendingReset(ctx context.Context, userID, scheduleName string) error
+	// AnnouncePendingReset clears Unannounced on the pending reset with this schedule name;
+	// ErrNotFound when that reset is no longer pending (cancelled meanwhile).
+	AnnouncePendingReset(ctx context.Context, userID, scheduleName string) error
 	// AddRecoveryFailure counts one wrong recovery key. The MaxRecoveryAttempts-th in a row
 	// sets the block until now + RecoveryBlock and starts the count again; blocked is true
 	// only for the call that set it, so one email goes out.
@@ -84,6 +93,20 @@ func (m *Memory) ClearPendingReset(_ context.Context, userID, scheduleName strin
 		return ErrNotFound
 	}
 	p.PendingReset = nil
+	m.profiles[userID] = p
+	return nil
+}
+
+func (m *Memory) AnnouncePendingReset(_ context.Context, userID, scheduleName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok || p.PendingReset == nil || p.PendingReset.ScheduleName != scheduleName {
+		return ErrNotFound
+	}
+	r := *p.PendingReset
+	r.Unannounced = false
+	p.PendingReset = &r
 	m.profiles[userID] = p
 	return nil
 }
@@ -141,6 +164,11 @@ func (d *Dynamo) StartPendingReset(ctx context.Context, userID string, r Pending
 
 func (d *Dynamo) ClearPendingReset(ctx context.Context, userID, scheduleName string) error {
 	return d.updateProfile(ctx, userID, "REMOVE pendingReset", "pendingReset.scheduleName = :name",
+		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}})
+}
+
+func (d *Dynamo) AnnouncePendingReset(ctx context.Context, userID, scheduleName string) error {
+	return d.updateProfile(ctx, userID, "REMOVE pendingReset.unannounced", "pendingReset.scheduleName = :name",
 		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}})
 }
 

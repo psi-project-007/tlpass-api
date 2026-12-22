@@ -122,9 +122,12 @@ func (h *Handler) mfaReset(ctx context.Context, req request) response {
 	return jsonResponse(http.StatusOK, map[string]string{"reset": "done"})
 }
 
-// startMFAReset emails the cancel link, then starts the timed reset. The email goes first:
-// a signed-out owner can stop the reset only with its link, so when the email cannot be sent
-// no reset starts and the request fails (503 notice_failed) and can be sent again.
+// startMFAReset starts the timed reset and emails the cancel link. The reset is stored (and
+// its timer set) first, marked unannounced, so the link works the moment it arrives; once the
+// email is sent the mark is cleared. A signed-out owner can stop the reset only with that
+// link, so when the email cannot be sent the reset is cancelled and the request fails (503
+// notice_failed) and can be sent again; a reset whose mark stays (the cancel failed too) is
+// dropped by its timer, never completed.
 func (h *Handler) startMFAReset(ctx context.Context, user, email string, pending *store.PendingReset) response {
 	if pending != nil {
 		return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": pending.CompletesAt})
@@ -133,16 +136,10 @@ func (h *Handler) startMFAReset(ctx context.Context, user, email string, pending
 	if err != nil {
 		return internal(err)
 	}
-	link := h.PortalURL + "/reset/cancel#" + user + "." + token
-	text := "Someone asked to reset two-step login on your TLPass account. It completes at " + r.CompletesAt +
-		" (UTC). If this was not you, cancel it now: " + link
-	if err := h.notifyLink(ctx, email, mfaRequestedSubject, text, link); err != nil {
-		slog.ErrorContext(ctx, "reset email not sent, reset not started", "error", err)
-		return errorResponse(http.StatusServiceUnavailable, "notice_failed")
-	}
+	r.Unannounced = true
 	err = h.Resets.Begin(ctx, user, r)
 	if errors.Is(err, reset.ErrPending) {
-		// Another request started one meanwhile; the link just sent does not match it.
+		// Another request started one since the profile was read.
 		if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil {
 			return jsonResponse(http.StatusConflict, map[string]string{"error": "reset_pending", "completesAt": p.PendingReset.CompletesAt})
 		}
@@ -150,6 +147,27 @@ func (h *Handler) startMFAReset(ctx context.Context, user, email string, pending
 	}
 	if err != nil {
 		return internal(err)
+	}
+	link := h.PortalURL + "/reset/cancel#" + user + "." + token
+	text := "Someone asked to reset two-step login on your TLPass account. It completes at " + r.CompletesAt +
+		" (UTC). If this was not you, cancel it now: " + link
+	if err := h.notifyLink(ctx, email, mfaRequestedSubject, text, link); err != nil {
+		slog.ErrorContext(ctx, "reset email not sent, reset cancelled", "error", err)
+		if cerr := h.Resets.Cancel(ctx, user, r); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+			slog.ErrorContext(ctx, "unannounced reset not cancelled; its timer drops it", "error", cerr)
+		}
+		return errorResponse(http.StatusServiceUnavailable, "notice_failed")
+	}
+	err = h.Store.AnnouncePendingReset(ctx, user, r.ScheduleName)
+	if errors.Is(err, store.ErrNotFound) {
+		// The owner already followed the link and cancelled it.
+		return jsonResponse(http.StatusAccepted, map[string]string{"reset": "pending", "completesAt": r.CompletesAt})
+	}
+	if err != nil {
+		if cerr := h.Resets.Cancel(ctx, user, r); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+			slog.ErrorContext(ctx, "unannounced reset not cancelled; its timer drops it", "error", cerr)
+		}
+		return internal(fmt.Errorf("reset not marked announced: %w", err))
 	}
 	return jsonResponse(http.StatusAccepted, map[string]string{"reset": "pending", "completesAt": r.CompletesAt})
 }
@@ -254,8 +272,9 @@ func (h *Handler) cancelReset(ctx context.Context, user string, r store.PendingR
 
 // CompleteReset runs when a reset timer fires. It completes only a reset that is still
 // pending under that schedule name; a cancelled or already completed one does nothing. If
-// completing fails, the reset is put back, a retry timer is set (RetryAfter) and the error
-// returned, so Lambda's retry of the event or the retry timer can complete it.
+// completing fails, the reset is put back with a retry timer (RetryAfter) and the error
+// returned, so Lambda's retry of the event or the retry timer can complete it; a cancel
+// meanwhile deletes both timers.
 func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 	if h.Resets == nil || h.MFA == nil {
 		return errors.New("resets are not configured")
@@ -271,10 +290,8 @@ func (h *Handler) CompleteReset(ctx context.Context, f reset.Fired) error {
 			err = h.finishMFAReset(ctx, f.UserID, email)
 		}
 		if err != nil {
-			if restoreErr := h.Resets.Restore(ctx, f.UserID, r); restoreErr != nil {
-				slog.ErrorContext(ctx, "claimed reset not restored", "error", restoreErr)
-			} else if retryErr := h.Resets.Retry(ctx, f); retryErr != nil {
-				slog.ErrorContext(ctx, "reset retry timer not set", "error", retryErr)
+			if retryErr := h.Resets.Retry(ctx, f, r); retryErr != nil {
+				slog.ErrorContext(ctx, "reset retry not set up", "error", retryErr)
 			}
 			return err
 		}
