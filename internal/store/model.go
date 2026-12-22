@@ -66,6 +66,10 @@ type Profile struct {
 	// MasterPendingAuth is the SHA-256 (hex) of the Auth Hash the pending change gives
 	// Cognito, so finishing a stopped change sets that same password (TLP-007).
 	MasterPendingAuth string `dynamodbav:"masterPendingAuth,omitempty"`
+	// MasterUnfinishedAuth is set by the promote, from MasterPendingAuth, in the same write:
+	// the new slot is master, but the other sessions may not have ended and the email may not
+	// have gone out. FinishMasterChange removes it once both are done (TLP-007 AC3).
+	MasterUnfinishedAuth string `dynamodbav:"masterUnfinishedAuth,omitempty"`
 }
 
 // Lockout holds the server-side attempt counters on the profile, so reloading the page

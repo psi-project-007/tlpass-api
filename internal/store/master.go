@@ -28,6 +28,9 @@ type MasterStore interface {
 	PromotePendingMaster(ctx context.Context, userID, slot string) error
 	// ClearPendingMaster removes the pending slot if it is still slot ("" for any).
 	ClearPendingMaster(ctx context.Context, userID, slot string) error
+	// FinishMasterChange removes masterUnfinishedAuth if it is still auth: the change it
+	// marks has ended the other sessions and sent its email. No error when it is gone.
+	FinishMasterChange(ctx context.Context, userID, auth string) error
 }
 
 // ---- Memory ----
@@ -54,6 +57,7 @@ func (m *Memory) PromotePendingMaster(_ context.Context, userID, slot string) er
 	if !ok || p.Slots.MasterPending == "" || (slot != "" && p.Slots.MasterPending != slot) {
 		return ErrNotFound
 	}
+	p.MasterUnfinishedAuth = p.MasterPendingAuth
 	p.Slots.Master, p.Slots.MasterPending, p.MasterPendingSetAt, p.MasterPendingAuth = p.Slots.MasterPending, "", "", ""
 	m.profiles[userID] = p
 	return nil
@@ -64,6 +68,16 @@ func (m *Memory) ClearPendingMaster(_ context.Context, userID, slot string) erro
 	defer m.mu.Unlock()
 	if p, ok := m.profiles[userID]; ok && (slot == "" || p.Slots.MasterPending == slot) {
 		p.Slots.MasterPending, p.MasterPendingSetAt, p.MasterPendingAuth = "", "", ""
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
+func (m *Memory) FinishMasterChange(_ context.Context, userID, auth string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.profiles[userID]; ok && p.MasterUnfinishedAuth == auth {
+		p.MasterUnfinishedAuth = ""
 		m.profiles[userID] = p
 	}
 	return nil
@@ -121,7 +135,23 @@ func pendingIs(slot string) (string, map[string]types.AttributeValue) {
 
 func (d *Dynamo) PromotePendingMaster(ctx context.Context, userID, slot string) error {
 	cond, vals := pendingIs(slot)
-	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending REMOVE slots.masterPending, masterPendingSetAt, masterPendingAuth", cond, vals)
+	if vals == nil {
+		vals = map[string]types.AttributeValue{}
+	}
+	vals[":none"] = &types.AttributeValueMemberS{Value: ""}
+	// The change's Auth Hash moves to masterUnfinishedAuth in the same write, so the finish
+	// (other sessions, email) can be run again if this answer or the finish is lost.
+	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending, masterUnfinishedAuth = if_not_exists(masterPendingAuth, :none) "+
+		"REMOVE slots.masterPending, masterPendingSetAt, masterPendingAuth", cond, vals)
+}
+
+func (d *Dynamo) FinishMasterChange(ctx context.Context, userID, auth string) error {
+	err := d.updateProfile(ctx, userID, "REMOVE masterUnfinishedAuth", "masterUnfinishedAuth = :auth",
+		map[string]types.AttributeValue{":auth": &types.AttributeValueMemberS{Value: auth}})
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (d *Dynamo) ClearPendingMaster(ctx context.Context, userID, slot string) error {
