@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Memory is an in-memory Store for tests and local runs.
@@ -14,11 +16,13 @@ type Memory struct {
 	prelogins map[string]KDF
 	signups   map[string]string // user id -> email hash of a sign-up without a vault yet
 	profiles  map[string]Profile
+	resets    map[string]bool // user id + "/" + id of an applied wrong-unlock reset
 	items     map[string]map[string]Item
 	sessions  map[string]Session           // user id + "/" + session id
 	gone      map[string]map[string]string // user id -> item id -> updatedAt of its permanent delete
 	verify    map[string]memVerify
 	testCodes map[string]testCode
+	testNotes map[string][]testNote
 }
 
 // NewMemory returns an empty in-memory store.
@@ -27,11 +31,13 @@ func NewMemory() *Memory {
 		prelogins: map[string]KDF{},
 		signups:   map[string]string{},
 		profiles:  map[string]Profile{},
+		resets:    map[string]bool{},
 		items:     map[string]map[string]Item{},
 		sessions:  map[string]Session{},
 		gone:      map[string]map[string]string{},
 		verify:    map[string]memVerify{},
 		testCodes: map[string]testCode{},
+		testNotes: map[string][]testNote{},
 	}
 }
 
@@ -146,6 +152,70 @@ func (m *Memory) UpdateSettings(_ context.Context, userID string, s Settings) er
 	}
 	p.Settings = s
 	m.profiles[userID] = p
+	return nil
+}
+
+func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string, since *string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if slices.Contains(p.Lockout.WrongUnlockIDs, attempt) {
+		return p.Lockout.WrongUnlock, nil
+	}
+	if since != nil && *since != p.Lockout.LastReset {
+		return p.Lockout.WrongUnlock, ErrStaleReset
+	}
+	p.Lockout.WrongUnlock++
+	p.Lockout.WrongUnlockIDs = append(slices.Clone(p.Lockout.WrongUnlockIDs), attempt)
+	m.profiles[userID] = p
+	return p.Lockout.WrongUnlock, nil
+}
+
+func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.resets[userID+"/"+reset] {
+		return nil
+	}
+	m.resets[userID+"/"+reset] = true
+	if p, ok := m.profiles[userID]; ok {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs, p.Lockout.LastReset = 0, nil, reset
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
+// sameGeneration: gen is nil (not checked) or the profile's last reset.
+func sameGeneration(p Profile, gen *string) bool {
+	return gen == nil || *gen == p.Lockout.LastReset
+}
+
+func (m *Memory) ClearWrongUnlocksFrom(_ context.Context, userID string, seen int, gen *string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.profiles[userID]; ok && p.Lockout.WrongUnlock >= seen && sameGeneration(p, gen) {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		m.profiles[userID] = p
+	}
+	return nil
+}
+
+func (m *Memory) EndWrongUnlocks(_ context.Context, userID, sessionID string, gen *string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	_, live := m.sessions[userID+"/"+sessionID]
+	if !ok || !live {
+		return ErrNotFound
+	}
+	if sameGeneration(p, gen) {
+		p.Lockout.WrongUnlock, p.Lockout.WrongUnlockIDs = 0, nil
+		m.profiles[userID] = p
+	}
+	delete(m.sessions, userID+"/"+sessionID)
 	return nil
 }
 

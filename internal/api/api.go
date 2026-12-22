@@ -61,6 +61,8 @@ var routes = map[string]route{
 	"POST /profile/recovery-confirmed": (*Handler).confirmRecovery,
 	"PUT /profile/recovery-key":        (*Handler).replaceRecoveryKey,
 	"PUT /profile/settings":            (*Handler).updateSettings,
+	"POST /unlock/failed":              (*Handler).unlockFailed,
+	"POST /unlock/succeeded":           (*Handler).unlockSucceeded,
 	"GET /items":                       (*Handler).listItems,
 	"POST /items":                      (*Handler).createItem,
 	"PUT /items/{id}":                  (*Handler).updateItem,
