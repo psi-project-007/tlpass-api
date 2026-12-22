@@ -146,7 +146,7 @@ func TestMFAResetWithRecoveryKey(t *testing.T) {
 func TestMFAResetFailsWhileSessionsStay(t *testing.T) {
 	h, mfa, _ := mfaHandler(t)
 	real := h.Store
-	h.Store = failingFinish{real}
+	h.Store = failingSessionEnd{real}
 	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, rightKey), nil, nil); s != http.StatusInternalServerError {
 		t.Fatalf("reset with sessions left: %d", s)
 	}
@@ -323,6 +323,81 @@ func TestMFAResetCompletes(t *testing.T) {
 	}
 	if err := h.CompleteReset(ctx, *ev.Reset); err != nil || mfa.disabled != 1 {
 		t.Fatalf("second firing: %v, disabled %d", err, mfa.disabled)
+	}
+}
+
+type failingSessionEnd struct{ store.Store }
+
+func (failingSessionEnd) DeleteSession(context.Context, string, string) error {
+	return errors.New("table unavailable")
+}
+
+type failingNotes struct{ store.Store }
+
+func (failingNotes) PutTestNote(context.Context, string, string, time.Time) error {
+	return errors.New("mail unavailable")
+}
+
+// Story AC5, TPASS-150 AC1: a reset never goes ahead without its emails. When the cancel
+// link cannot be sent, no reset starts (503 notice_failed) and the request can be sent again.
+// When the completion email cannot be sent at the end of the wait, nothing changes: the reset
+// is put back with a retry timer, which completes it once the email goes out.
+func TestMFAResetNeedsItsNotices(t *testing.T) {
+	h, mfa, timers := mfaHandler(t)
+	ctx := context.Background()
+	real := h.Store
+	h.Store = failingNotes{real}
+	if s, res := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, ""), nil, nil); s != http.StatusServiceUnavailable || res["error"] != "notice_failed" {
+		t.Fatalf("start without the cancel email: %d %v", s, res)
+	}
+	if p, _ := real.GetProfile(ctx, userA); p.PendingReset != nil || len(timers.set) != 0 {
+		t.Fatalf("reset started without its email: %+v, timers %v", p.PendingReset, timers.set)
+	}
+	h.Store = real
+	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, ""), nil, nil); s != http.StatusAccepted {
+		t.Fatalf("start again: %d", s)
+	}
+	if n := mfaNotes(t, h); len(n) != 1 || !strings.HasPrefix(n[0], mfaRequestedSubject+" "+portalBase+"/reset/cancel#") {
+		t.Fatalf("notes %v", n)
+	}
+	p, _ := real.GetProfile(ctx, userA)
+	fired := reset.Fired{UserID: userA, Type: reset.TypeMFA, ScheduleName: p.PendingReset.ScheduleName}
+
+	h.Store = failingNotes{real}
+	if err := h.CompleteReset(ctx, fired); err == nil {
+		t.Fatal("completion without its email returned nil")
+	}
+	if mfa.disabled != 0 || sessionCount(t, h) != 2 {
+		t.Fatalf("reset went ahead without its email: disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
+	}
+	if p, _ := real.GetProfile(ctx, userA); p.PendingReset == nil || p.PendingReset.ScheduleName != fired.ScheduleName {
+		t.Fatalf("not put back: %+v", p.PendingReset)
+	}
+	var retry []byte
+	for name, in := range timers.inputs {
+		if name != fired.ScheduleName && strings.HasPrefix(name, fired.ScheduleName+"-r") {
+			retry = in
+			if want := h.Now().Add(reset.RetryAfter).Truncate(time.Second); !timers.set[name].Equal(want) {
+				t.Fatalf("retry at %v, want %v", timers.set[name], want)
+			}
+		}
+	}
+	if retry == nil {
+		t.Fatalf("no retry timer: %v", timers.set)
+	}
+
+	h.Store = real
+	if _, err := h.Invoke(ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	if mfa.disabled != 1 || sessionCount(t, h) != 0 {
+		t.Fatalf("retry: disabled %d, sessions %d", mfa.disabled, sessionCount(t, h))
+	}
+	if n := mfaNotes(t, h); n[len(n)-1] != mfaResetSubject {
+		t.Fatalf("notes %v", n)
+	}
+	if p, _ := real.GetProfile(ctx, userA); p.PendingReset != nil {
+		t.Fatalf("still pending %+v", p.PendingReset)
 	}
 }
 
