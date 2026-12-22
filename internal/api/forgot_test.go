@@ -440,7 +440,7 @@ func TestRecoveryWaitsForARunningPasswordChange(t *testing.T) {
 	token := res["recoveryToken"].(string)
 	recoveryMFA(t, h, token, rightTOTP)
 	at := now.UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, "running", at.Format(time.RFC3339Nano), at.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, "running", "", at.Format(time.RFC3339Nano), at.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := completeRecovery(t, h, token); s != http.StatusConflict || res["error"] != "change_in_progress" {

@@ -63,7 +63,7 @@ func TestRecoveryRecordContract(t *testing.T) {
 			if err := s.ConfirmRecovery(ctx, "rc1", "2026-12-19T10:01:00Z"); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPendingMaster(ctx, "rc1", "pending", "2026-12-19T10:02:00Z", "2026-12-19T10:01:00Z", MasterBasis{KDF: DefaultKDF, Master: "m1"}); err != nil {
+			if err := s.SetPendingMaster(ctx, "rc1", "pending", "", "2026-12-19T10:02:00Z", "2026-12-19T10:01:00Z", MasterBasis{KDF: DefaultKDF, Master: "m1"}); err != nil {
 				t.Fatal(err)
 			}
 			// A change whose pending slot is newer than StaleBefore may still write Cognito: the
@@ -83,7 +83,7 @@ func TestRecoveryRecordContract(t *testing.T) {
 				t.Fatalf("prelogin %+v %v", k, err)
 			}
 			// A change checked against the profile from before the recovery stops.
-			if err := s.SetPendingMaster(ctx, "rc1", "p1", "2026-12-19T10:03:30Z", "2026-12-19T10:02:30Z", MasterBasis{KDF: DefaultKDF, Master: "m1"}); !errors.Is(err, ErrConflict) {
+			if err := s.SetPendingMaster(ctx, "rc1", "p1", "", "2026-12-19T10:03:30Z", "2026-12-19T10:02:30Z", MasterBasis{KDF: DefaultKDF, Master: "m1"}); !errors.Is(err, ErrConflict) {
 				t.Fatalf("change from before the recovery: %v", err)
 			}
 			if got, _ := s.GetProfile(ctx, "rc1"); got.Slots.MasterPending != "" {
@@ -97,7 +97,7 @@ func TestRecoveryRecordContract(t *testing.T) {
 			if err := s.PutRecovery(ctx, "rc1", 0, claimed); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPendingMaster(ctx, "rc1", "p2", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z", MasterBasis{KDF: newKDF, Master: "m2"}); !errors.Is(err, ErrExists) {
+			if err := s.SetPendingMaster(ctx, "rc1", "p2", "", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z", MasterBasis{KDF: newKDF, Master: "m2"}); !errors.Is(err, ErrExists) {
 				t.Fatalf("change beside a claimed recovery: %v", err)
 			}
 			expired := claimed
@@ -105,7 +105,7 @@ func TestRecoveryRecordContract(t *testing.T) {
 			if err := s.PutRecovery(ctx, "rc1", 1, expired); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPendingMaster(ctx, "rc1", "p2", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z", MasterBasis{KDF: newKDF, Master: "m2"}); err != nil {
+			if err := s.SetPendingMaster(ctx, "rc1", "p2", "", "2026-12-19T10:04:00Z", "2026-12-19T10:03:00Z", MasterBasis{KDF: newKDF, Master: "m2"}); err != nil {
 				t.Fatalf("change after the claim expired: %v", err)
 			}
 			if err := s.DeleteAccountData(ctx, "rc1", "rce1"); err != nil {

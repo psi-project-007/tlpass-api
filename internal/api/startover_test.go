@@ -441,7 +441,7 @@ func TestStartOverWaitsForARunningPasswordChange(t *testing.T) {
 	}
 	*w.now = w.now.Add(2*time.Minute + time.Second)
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, "running", now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, "running", "", now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	for name := range w.timers.set {

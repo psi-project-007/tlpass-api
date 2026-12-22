@@ -175,7 +175,7 @@ func TestMasterPasswordChange(t *testing.T) {
 		t.Errorf("pending slot shown after a full change: %v", res)
 	}
 	p := profileOf(t, h)
-	if p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" || p.Slots.Recovery != oldSlot {
+	if p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" || p.MasterPendingAuth != "" || p.Slots.Recovery != oldSlot {
 		t.Errorf("profile %+v", p)
 	}
 	if len(cognito.set) != 1 || cognito.set[0] != newHash {
@@ -246,11 +246,22 @@ func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
 	if s != http.StatusOK || slots["master"] != oldSlot || slots["masterPending"] != newSlot2 {
 		t.Fatalf("profile: %d %v", s, res)
 	}
-	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(3600)); s != http.StatusForbidden || res["error"] != "reauth_required" {
+	if p := profileOf(t, h); p.MasterPendingAuth != pendingAuth(newHash) {
+		t.Fatalf("pending slot not bound to the new Auth Hash: %+v", p)
+	}
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(3600)); s != http.StatusForbidden || res["error"] != "reauth_required" {
 		t.Fatalf("promote with an old sign-in: %d %v", s, res)
 	}
-	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+	// While the change may still be running (under a minute), it is left to finish.
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("promote of a fresh slot: %d %v", s, res)
+	}
+	later(h, 2*time.Minute)
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
 		t.Fatalf("promote: %d %v", s, res)
+	}
+	if last := cognito.set[len(cognito.set)-1]; last != newHash {
+		t.Errorf("Cognito last set to %q, want the new Auth Hash", last)
 	}
 	if ids := liveSessions(t, h); len(ids) != 1 || ids[0] != "jti-here" {
 		t.Errorf("sessions left after the promote %v", ids)
@@ -258,8 +269,78 @@ func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
 	if n := notes(t, h); len(n) != 1 || n[0] != masterChangedSubject {
 		t.Errorf("notes %v", n)
 	}
-	if s, res := call(t, h, "POST /profile/master-password/promote", "", nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "nothing_pending" {
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "nothing_pending" {
 		t.Errorf("second promote: %d %v", s, res)
+	}
+}
+
+func promoteJSON(hash string) string { return `{"authHash":"` + hash + `"}` }
+
+// stoppedBeforeCognito is a change that stopped after its pending slot was stored and before
+// Cognito took the new Auth Hash: Cognito still holds the old one.
+func stoppedBeforeCognito(t *testing.T) (*Handler, *fakeCognito) {
+	t.Helper()
+	h, cognito := masterHandler(t)
+	now := h.Now().UTC()
+	if err := h.Store.SetPendingMaster(context.Background(), userA, newSlot2, pendingAuth(newHash), now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+		t.Fatal(err)
+	}
+	later(h, 2*time.Minute)
+	return h, cognito
+}
+
+// TPASS-145 AC2 (review of 5283d78): a recent sign-in made with the old password, after a
+// change stopped before the Cognito step, must not leave a master slot that Cognito's
+// password cannot open. Promoting finishes the change instead: Cognito gets the new Auth
+// Hash before the slot is promoted, so the new password logs in and opens the vault.
+func TestMasterPasswordPromoteBeforeCognitoTookTheNewHash(t *testing.T) {
+	h, cognito := stoppedBeforeCognito(t)
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("promote: %d %v", s, res)
+	}
+	if len(cognito.set) != 1 || cognito.set[0] != newHash {
+		t.Fatalf("Cognito updates %v, want the new Auth Hash set once before the promote", cognito.set)
+	}
+	if p := profileOf(t, h); p.Slots.MasterPending != "" || p.MasterPendingAuth != "" {
+		t.Errorf("pending slot left: %+v", p)
+	}
+}
+
+// Without the Auth Hash the stopped change gave, nothing happens: no Cognito call, no promote.
+func TestMasterPasswordPromoteNeedsTheChangesAuthHash(t *testing.T) {
+	h, cognito := stoppedBeforeCognito(t)
+	for _, body := range []string{"", `{}`, promoteJSON(oldHash), `{"authHash":"short"}`} {
+		s, res := call(t, h, "POST /profile/master-password/promote", body, nil, masterClaims(0))
+		if s != http.StatusConflict && s != http.StatusBadRequest {
+			t.Errorf("promote %q: %d %v", body, s, res)
+		}
+	}
+	if p := profileOf(t, h); len(cognito.set) != 0 || p.Slots.Master != oldSlot || p.Slots.MasterPending != newSlot2 {
+		t.Errorf("Cognito %v, profile %+v", cognito.set, p)
+	}
+	if len(liveSessions(t, h)) != 3 || len(notes(t, h)) != 0 {
+		t.Error("sessions ended or email sent")
+	}
+}
+
+// If Cognito refuses the new Auth Hash during the promote, the old master slot stays (the old
+// password, which Cognito still holds, opens it) and the slot stays pending for a later try.
+func TestMasterPasswordPromoteCognitoFailureKeepsTheOldSlot(t *testing.T) {
+	h, cognito := stoppedBeforeCognito(t)
+	cognito.fail[1] = true
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("promote: %d %v", s, res)
+	}
+	if p := profileOf(t, h); p.Slots.Master != oldSlot || p.Slots.MasterPending != newSlot2 || p.MasterPendingAuth != pendingAuth(newHash) {
+		t.Fatalf("profile %+v", p)
+	}
+	// The claim renewed the slot: a retry waits until no promote can still be running.
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "change_in_progress" {
+		t.Fatalf("retry at once: %d %v", s, res)
+	}
+	later(h, 2*time.Minute)
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(-120)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
+		t.Fatalf("retry: %d %v", s, res)
 	}
 }
 
@@ -271,7 +352,7 @@ func TestMasterPasswordOneChangeAtATime(t *testing.T) {
 	ctx := context.Background()
 	other := "v1.QQQQQQQQQQQQQQQQ.QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, other, now.Add(-10*time.Second).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-10*time.Second).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "change_in_progress" {
@@ -283,7 +364,7 @@ func TestMasterPasswordOneChangeAtATime(t *testing.T) {
 	if err := h.Store.ClearPendingMaster(ctx, userA, other); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Store.SetPendingMaster(ctx, userA, other, now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
@@ -304,7 +385,7 @@ func TestMasterPasswordFailureKeepsAnotherChangesSlot(t *testing.T) {
 	// The store refuses to clear or promote a slot that is not the one named.
 	ctx := context.Background()
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, newSlot2, now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, newSlot2, "", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.Store.ClearPendingMaster(ctx, userA, oldSlot); err != nil || profileOf(t, h).Slots.MasterPending != newSlot2 {

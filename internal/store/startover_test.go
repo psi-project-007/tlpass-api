@@ -175,7 +175,7 @@ func TestStartOverAndMasterChangesTakeTurns(t *testing.T) {
 			basis := MasterBasis{KDF: DefaultKDF, Master: "m"}
 			now := time.Now().UTC()
 			at := now.Add(-10 * time.Second).Format(time.RFC3339Nano)
-			if err := s.SetPendingMaster(ctx, "st1", "p", at, now.Add(-time.Minute).Format(time.RFC3339Nano), basis); err != nil {
+			if err := s.SetPendingMaster(ctx, "st1", "p", "", at, now.Add(-time.Minute).Format(time.RFC3339Nano), basis); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.StartOver(ctx, "st1", now.Add(-time.Minute).Format(time.RFC3339Nano)); !errors.Is(err, ErrExists) {
@@ -193,7 +193,7 @@ func TestStartOverAndMasterChangesTakeTurns(t *testing.T) {
 			if err := s.CreateProfile(ctx, "st2", "st2e", p); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPendingMaster(ctx, "st2", "q", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basis); !errors.Is(err, ErrClosed) {
+			if err := s.SetPendingMaster(ctx, "st2", "q", "", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basis); !errors.Is(err, ErrClosed) {
 				t.Fatalf("change inside the start-over fence: %v", err)
 			}
 			if err := s.CloseAccount(ctx, "st2"); err != nil {
