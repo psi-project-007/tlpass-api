@@ -20,12 +20,13 @@ import (
 // first names its own slot, so an overlapping change cannot promote or clear another's slot.
 type MasterStore interface {
 	// SetPendingMaster stores the new master slot as slots.masterPending with
-	// masterPendingSetAt = at. ErrExists while a recovery completion holds a claim
+	// masterPendingSetAt = at and masterPendingAuth = auth (a hash of the Auth Hash the change
+	// gives Cognito). ErrExists while a recovery completion holds a claim
 	// (Recovery.CompletionClaimed), or while another change's pending slot was set after
 	// staleBefore; an older one (a change that stopped half-way) is replaced. ErrNotFound if
 	// the vault is not set up. ErrConflict when the profile's KDF or master slot is no longer
 	// basis, the profile the caller checked the change against (a recovery completed between).
-	SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error
+	SetPendingMaster(ctx context.Context, userID, slot, auth, at, staleBefore string, basis MasterBasis) error
 	// PromotePendingMaster moves the pending slot to slots.master, only if it is still slot
 	// (any pending slot when slot is ""); ErrNotFound otherwise.
 	PromotePendingMaster(ctx context.Context, userID, slot string) error
@@ -44,7 +45,7 @@ func (b MasterBasis) matches(p Profile) bool { return p.KDF == b.KDF && p.Slots.
 
 // ---- Memory ----
 
-func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error {
+func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, auth, at, staleBefore string, basis MasterBasis) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.profiles[userID]
@@ -60,7 +61,7 @@ func (m *Memory) SetPendingMaster(_ context.Context, userID, slot, at, staleBefo
 	if r, ok := m.recoveries().Load(userID); ok && r.(Recovery).CompletionClaimed(clock(at)) {
 		return ErrExists
 	}
-	p.Slots.MasterPending, p.MasterPendingSetAt = slot, at
+	p.Slots.MasterPending, p.MasterPendingSetAt, p.MasterPendingAuth = slot, at, auth
 	m.profiles[userID] = p
 	return nil
 }
@@ -72,7 +73,7 @@ func (m *Memory) PromotePendingMaster(_ context.Context, userID, slot string) er
 	if !ok || p.Slots.MasterPending == "" || (slot != "" && p.Slots.MasterPending != slot) {
 		return ErrNotFound
 	}
-	p.Slots.Master, p.Slots.MasterPending, p.MasterPendingSetAt = p.Slots.MasterPending, "", ""
+	p.Slots.Master, p.Slots.MasterPending, p.MasterPendingSetAt, p.MasterPendingAuth = p.Slots.MasterPending, "", "", ""
 	m.profiles[userID] = p
 	return nil
 }
@@ -81,7 +82,7 @@ func (m *Memory) ClearPendingMaster(_ context.Context, userID, slot string) erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p, ok := m.profiles[userID]; ok && (slot == "" || p.Slots.MasterPending == slot) {
-		p.Slots.MasterPending, p.MasterPendingSetAt = "", ""
+		p.Slots.MasterPending, p.MasterPendingSetAt, p.MasterPendingAuth = "", "", ""
 		m.profiles[userID] = p
 	}
 	return nil
@@ -108,7 +109,7 @@ func (d *Dynamo) updateProfile(ctx context.Context, userID, update, cond string,
 	return err
 }
 
-func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBefore string, basis MasterBasis) error {
+func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, auth, at, staleBefore string, basis MasterBasis) error {
 	str := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
 	kdf, err := attributevalue.Marshal(basis.KDF)
 	if err != nil {
@@ -118,10 +119,10 @@ func (d *Dynamo) SetPendingMaster(ctx context.Context, userID, slot, at, staleBe
 		{Update: &types.Update{
 			TableName:        &d.Table,
 			Key:              key(userPK(userID), profileSK),
-			UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at"),
+			UpdateExpression: aws.String("SET slots.masterPending = :slot, masterPendingSetAt = :at, masterPendingAuth = :auth"),
 			ConditionExpression: aws.String("slots.master = :master AND kdf = :kdf AND " +
 				"(attribute_not_exists(slots.masterPending) OR attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
-			ExpressionAttributeValues: map[string]types.AttributeValue{":slot": str(slot), ":at": str(at), ":stale": str(staleBefore),
+			ExpressionAttributeValues: map[string]types.AttributeValue{":slot": str(slot), ":auth": str(auth), ":at": str(at), ":stale": str(staleBefore),
 				":master": str(basis.Master), ":kdf": kdf},
 			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 		}},
@@ -175,12 +176,12 @@ func pendingIs(slot string) (string, map[string]types.AttributeValue) {
 
 func (d *Dynamo) PromotePendingMaster(ctx context.Context, userID, slot string) error {
 	cond, vals := pendingIs(slot)
-	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending REMOVE slots.masterPending, masterPendingSetAt", cond, vals)
+	return d.updateProfile(ctx, userID, "SET slots.master = slots.masterPending REMOVE slots.masterPending, masterPendingSetAt, masterPendingAuth", cond, vals)
 }
 
 func (d *Dynamo) ClearPendingMaster(ctx context.Context, userID, slot string) error {
 	cond, vals := pendingIs(slot)
-	err := d.updateProfile(ctx, userID, "REMOVE slots.masterPending, masterPendingSetAt", cond, vals)
+	err := d.updateProfile(ctx, userID, "REMOVE slots.masterPending, masterPendingSetAt, masterPendingAuth", cond, vals)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
