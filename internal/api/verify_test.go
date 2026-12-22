@@ -69,7 +69,7 @@ func TestSaveIsRefusedUntilTheEmailIsVerified(t *testing.T) {
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusForbidden || body["error"] != "recovery_unconfirmed" {
 		t.Fatalf("verified, recovery key not confirmed: %d %v", s, body)
 	}
-	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, claims); s != http.StatusNoContent {
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, claims); s != http.StatusNoContent {
 		t.Fatalf("confirm: %d", s)
 	}
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusCreated {
@@ -91,7 +91,7 @@ func TestVerifyBeforeVaultSetup(t *testing.T) {
 		t.Fatalf("verify: %d", s)
 	}
 	call(t, h, "POST /profile", profileJSON, nil, claims)
-	call(t, h, "POST /profile/recovery-confirmed", "", nil, claims)
+	call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, claims)
 	create := `{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"2026-12-09T10:00:00Z"}`
 	if s, body := call(t, h, "POST /items", create, nil, claims); s != http.StatusCreated {
 		t.Fatalf("save: %d %v", s, body)

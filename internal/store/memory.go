@@ -107,6 +107,21 @@ func (m *Memory) ConfirmRecovery(_ context.Context, userID, at string) error {
 	return nil
 }
 
+func (m *Memory) ConfirmRecoveryKey(_ context.Context, userID, verifierHash, at string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok || p.Slots.Recovery == "" {
+		return ErrNotFound
+	}
+	if p.RecoveryVerifierHash != verifierHash {
+		return ErrConflict
+	}
+	p.RecoveryConfirmedAt = at
+	m.profiles[userID] = p
+	return nil
+}
+
 func (m *Memory) ReplaceRecovery(_ context.Context, userID, slot, verifierHash string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
