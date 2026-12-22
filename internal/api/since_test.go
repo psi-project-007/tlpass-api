@@ -298,3 +298,57 @@ func TestSyncReportsPermanentDeletes(t *testing.T) {
 		t.Fatalf("full list: %d %v", s, body)
 	}
 }
+
+// A full read in pages ends with a cursor for the first sync poll (web #40 review): the server
+// clock less syncSettle when the first page was read. An entry saved on another device while
+// later pages are read can be on a page already read; the first poll from this cursor finds it.
+func TestListItemsFullReadCursor(t *testing.T) {
+	h := newVerifiedHandler(t)
+	h.PageSize = 2
+	clock := fixedNow
+	h.Now = func() time.Time { return clock }
+	ids := []string{
+		"00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003",
+	}
+	for _, id := range ids {
+		if s, body := call(t, h, "POST /items", `{"id":"`+id+`","data":"`+blob+`","priority":"low","lastChangedAt":"2026-12-09T10:00:00Z"}`, nil, userClaims); s != http.StatusCreated {
+			t.Fatalf("create: %d %v", s, body)
+		}
+	}
+	clock = clock.Add(time.Hour)
+	readStart := clock
+	s, body := call(t, h, "GET /items", "", nil, userClaims)
+	token, _ := body["nextToken"].(string)
+	if s != http.StatusOK || token == "" || body["cursor"] != nil {
+		t.Fatalf("page 1: %d %v", s, body)
+	}
+
+	// Another device edits the first entry (already read) and, later, the last one (not yet read).
+	clock = clock.Add(2 * time.Second)
+	if s, b := call(t, h, "PUT /items/{id}", `{"id":"`+ids[0]+`","data":"`+blob+`","priority":"low","version":1,"lastChangedAt":"2026-12-09T10:00:00Z"}`, map[string]string{"id": ids[0]}, userClaims); s != http.StatusOK {
+		t.Fatalf("edit first: %d %v", s, b)
+	}
+	clock = clock.Add(10 * time.Second)
+	if s, b := call(t, h, "PUT /items/{id}", `{"id":"`+ids[2]+`","data":"`+blob+`","priority":"low","version":1,"lastChangedAt":"2026-12-09T10:00:00Z"}`, map[string]string{"id": ids[2]}, userClaims); s != http.StatusOK {
+		t.Fatalf("edit last: %d %v", s, b)
+	}
+	s, body = call(t, h, "GET /items?nextToken="+token, "", nil, userClaims)
+	cursor, _ := body["cursor"].(string)
+	if s != http.StatusOK || body["nextToken"] != nil {
+		t.Fatalf("page 2: %d %v", s, body)
+	}
+	if want := readStart.Add(-syncSettle).UTC().Format(store.TimeLayout); cursor != want {
+		t.Fatalf("cursor %q, want %q", cursor, want)
+	}
+
+	clock = clock.Add(time.Minute)
+	_, body = call(t, h, "GET /items?since="+cursor, "", nil, userClaims)
+	got := map[string]float64{}
+	for _, it := range body["items"].([]any) {
+		m := it.(map[string]any)
+		got[m["id"].(string)] = m["version"].(float64)
+	}
+	if got[ids[0]] != 2 || got[ids[2]] != 2 {
+		t.Fatalf("first poll after the read: %v", got)
+	}
+}
