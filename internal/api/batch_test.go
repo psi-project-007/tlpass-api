@@ -91,6 +91,10 @@ func TestCreateItemsBatchNeedsVerifiedEmail(t *testing.T) {
 	if err := h.Store.CreateProfile(ctx, userA, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
 		t.Fatal(err)
 	}
+	// Recovery confirmed, so the vault gate (TLP-040) lets GET /items through.
+	if err := h.Store.ConfirmRecovery(ctx, userA, "2026-12-09T09:05:00Z"); err != nil {
+		t.Fatal(err)
+	}
 	s, body := call(t, h, "POST /items", batchJSON(fakeIDs(3)...), nil, userClaims)
 	if s != http.StatusForbidden || body["error"] != "email_unverified" {
 		t.Fatalf("unverified batch: %d %v", s, body)

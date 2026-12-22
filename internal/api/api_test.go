@@ -51,6 +51,9 @@ func newVerifiedHandler(t *testing.T) *Handler {
 		if err := h.Store.CreateProfile(ctx, u, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
 			t.Fatal(err)
 		}
+		if err := h.Store.ConfirmRecovery(ctx, u, "2026-12-09T09:05:00Z"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return h
 }
@@ -264,7 +267,7 @@ func TestProfileLifecycle(t *testing.T) {
 	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusConflict {
 		t.Errorf("second create: %d", s)
 	}
-	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, userClaims); s != http.StatusNoContent {
 		t.Errorf("confirm: %d", s)
 	}
 	_, body = call(t, h, "GET /profile", "", nil, userClaims)
@@ -373,7 +376,7 @@ func TestCreateItemValidation(t *testing.T) {
 		`{"id":"` + itemID1 + `","data":"` + blob + `","priority":"high","lastChangedAt":"yesterday"}`,
 	}
 	for _, b := range bad {
-		if s, _ := call(t, newHandler(), "POST /items", b, nil, userClaims); s != http.StatusBadRequest {
+		if s, _ := call(t, newVerifiedHandler(t), "POST /items", b, nil, userClaims); s != http.StatusBadRequest {
 			t.Errorf("%s: %d", b, s)
 		}
 	}
@@ -654,8 +657,8 @@ func TestItemWritesNeedVerifiedEmail(t *testing.T) {
 	if s, body := call(t, h, "PUT /items/{id}", itemJSON(1), path, userClaims); s != http.StatusForbidden || body["error"] != "email_unverified" {
 		t.Fatalf("unverified update: %d %v", s, body)
 	}
-	if _, body := call(t, h, "GET /items", "", nil, userClaims); len(body["items"].([]any)) != 0 {
-		t.Fatalf("an unverified write was stored: %v", body)
+	if items, _ := h.Store.ListItems(context.Background(), userA); len(items) != 0 {
+		t.Fatalf("an unverified write was stored: %v", items)
 	}
 
 	// Verified: the same writes go through.
@@ -678,6 +681,9 @@ func TestTrashRoutesNeedVerifiedEmail(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := h.Store.CreateProfile(ctx, userA, hash, store.Profile{CreatedAt: "2026-12-09T09:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.ConfirmRecovery(ctx, userA, "2026-12-09T09:05:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	// Seeded directly: one live entry and one already in Trash.

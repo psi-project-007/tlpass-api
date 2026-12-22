@@ -85,7 +85,7 @@ func TestCreateSessionNeedsOriginJti(t *testing.T) {
 }
 
 func TestRoutesNeedALiveSession(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	mem := h.Store.(*store.Memory)
 
 	// No session recorded yet.
@@ -131,7 +131,7 @@ func TestExpiredSessionIsRefused(t *testing.T) {
 }
 
 func TestLastActiveAtMovesAtMostOnceAMinute(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	callWith(t, h, "POST /sessions", nil, sessionClaims)
 	at := func(d time.Duration) string {
 		h.Now = func() time.Time { return fixedNow.Add(d) }
@@ -152,7 +152,7 @@ func TestLastActiveAtMovesAtMostOnceAMinute(t *testing.T) {
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
 
 func TestLogoutDeletesTheSession(t *testing.T) {
-	h := newHandler()
+	h := newVerifiedHandler(t)
 	if status, _ := callWith(t, h, "POST /sessions", nil, sessionClaims); status != http.StatusCreated {
 		t.Fatal(status)
 	}
