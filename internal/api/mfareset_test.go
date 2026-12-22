@@ -487,6 +487,17 @@ func TestMFAResetCancelDeletesTheRetryTimer(t *testing.T) {
 	if p.PendingReset == nil || p.PendingReset.RetryTimer == "" || len(timers.set) != 1 {
 		t.Fatalf("retry not set up: %+v, timers %v", p.PendingReset, timers.set)
 	}
+	// The same event delivered again a minute later fails too: still one retry timer.
+	h.Now = func() time.Time { return fixedNow.Add(time.Minute) }
+	h.Resets.Now = h.Now
+	mfa.failDisable = true
+	if err := h.CompleteReset(ctx, fired); err == nil {
+		t.Fatal("second failure not returned")
+	}
+	mfa.failDisable = false
+	if p, _ := h.Store.GetProfile(ctx, userA); p.PendingReset == nil || len(timers.set) != 1 || timers.set[p.PendingReset.RetryTimer].IsZero() {
+		t.Fatalf("retry timers after a second failure: %+v, %v", p.PendingReset, timers.set)
+	}
 	if s, _ := call(t, h, "POST /reset/cancel", `{"token":"`+token+`"}`, nil, nil); s != http.StatusOK {
 		t.Fatalf("cancel: %d", s)
 	}
