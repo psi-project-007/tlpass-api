@@ -40,33 +40,47 @@ func (b itemBody) valid() bool {
 // pageSize caps one GET /items page; DynamoDB also stops a page at 1 MB (TPASS-186).
 const pageSize = 500
 
-// listItems returns one page of the caller's items. nextToken is opaque to the client
-// (base64url of the last item id); it is present while more items remain.
+// listItems returns one page of the caller's items. nextToken is opaque to the client; it is
+// present while more items remain. The last page has cursor, the since for the client's first
+// sync poll (TLP-033): the server clock less syncSettle, taken before the first page was read
+// and carried in the token. A change saved while later pages are read can be on a page already
+// read, so a cursor from the newest item seen could pass it; this one cannot.
 func (h *Handler) listItems(ctx context.Context, req request, user string) response {
 	if _, ok := req.QueryStringParameters["since"]; ok {
 		return h.listItemsSince(ctx, req, user)
 	}
-	after := ""
+	var tok pageToken
 	if token := req.QueryStringParameters["nextToken"]; token != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(token)
-		if err != nil || !itemID.Match(raw) {
+		if err != nil || json.Unmarshal(raw, &tok) != nil || !itemID.MatchString(tok.After) || tok.Watermark == "" {
 			return errorResponse(http.StatusBadRequest, "invalid_token")
 		}
-		after = string(raw)
+	} else {
+		tok.Watermark = h.Now().Add(-syncSettle).UTC().Format(store.TimeLayout)
 	}
 	limit := h.PageSize
 	if limit <= 0 {
 		limit = pageSize
 	}
-	items, next, err := h.Store.ListItemsPage(ctx, user, after, limit)
+	items, next, err := h.Store.ListItemsPage(ctx, user, tok.After, limit)
 	if err != nil {
 		return internal(err)
 	}
 	body := map[string]any{"items": items}
 	if next != "" {
-		body["nextToken"] = base64.RawURLEncoding.EncodeToString([]byte(next))
+		b, _ := json.Marshal(pageToken{After: next, Watermark: tok.Watermark})
+		body["nextToken"] = base64.RawURLEncoding.EncodeToString(b)
+	} else {
+		body["cursor"] = tok.Watermark
 	}
 	return jsonResponse(http.StatusOK, body)
+}
+
+// pageToken is a full-read page token: the last item id read, and the watermark set before
+// the first page.
+type pageToken struct {
+	After     string `json:"after"`
+	Watermark string `json:"watermark"`
 }
 
 // sincePageSize caps the records one sync page reads: 100 entries of at most 16 KB stay well
