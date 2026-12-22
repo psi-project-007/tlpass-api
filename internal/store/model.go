@@ -60,6 +60,9 @@ type Profile struct {
 	// MasterPendingSetAt is when the pending master slot was stored; a change that started
 	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
+	// MasterPendingAuth is the SHA-256 (hex) of the Auth Hash the pending change gives
+	// Cognito, so finishing a stopped change sets that same password (TLP-007).
+	MasterPendingAuth string `dynamodbav:"masterPendingAuth,omitempty"`
 }
 
 // Lockout holds the server-side attempt counters on the profile, so reloading the page
