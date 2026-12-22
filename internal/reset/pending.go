@@ -156,15 +156,30 @@ func (p *Pending) Begin(ctx context.Context, userID string, r store.PendingReset
 // RetryAfter is how long a reset whose completion failed waits before its timer fires again.
 const RetryAfter = 15 * time.Minute
 
-// Retry sets one more timer for a claimed reset that was put back after its completion
-// failed, so completion is tried again even after the Lambda's own retries of the event run
-// out. The timer has its own name (the reset's timer may still exist while it runs) but
-// carries the reset's schedule name, so a cancel or a completion in between makes it do
-// nothing.
-func (p *Pending) Retry(ctx context.Context, f Fired) error {
+// Retry sets one more timer for a claimed reset whose completion failed and puts the reset
+// back with that timer's name, so completion is tried again even after the Lambda's own
+// retries of the event run out, and a cancel in between deletes the retry timer too. The
+// timer has its own name (the reset's timer may still exist while it runs) but carries the
+// reset's schedule name. If the timer cannot be set, the reset is still put back (the
+// Lambda's retry can complete it) and the timer's error returned.
+func (p *Pending) Retry(ctx context.Context, f Fired, r store.PendingReset) error {
 	at := p.Now().UTC().Truncate(time.Second).Add(RetryAfter)
 	input, _ := json.Marshal(Event{Reset: &f})
-	return p.Timers.Create(ctx, f.ScheduleName+"-r"+strconv.FormatInt(at.Unix(), 36), at, input)
+	name := f.ScheduleName + "-r" + strconv.FormatInt(at.Unix(), 36)
+	timerErr := p.Timers.Create(ctx, name, at, input)
+	if timerErr == nil {
+		r.RetryTimer = name
+	}
+	if err := p.Restore(ctx, f.UserID, r); err != nil {
+		if timerErr == nil {
+			// Nothing to retry: the timer would find no pending reset anyway.
+			if delErr := p.Timers.Delete(ctx, name); delErr != nil {
+				slog.ErrorContext(ctx, "retry timer left without a reset", "error", delErr)
+			}
+		}
+		return fmt.Errorf("claimed reset not restored: %w", err)
+	}
+	return timerErr
 }
 
 // TokenMatches compares the SHA-256 of a cancel token with the stored hash in constant time.
@@ -177,7 +192,8 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Cancel removes the reset's timer, then the pending reset (TPASS-150 AC3). The timer goes
+// Cancel removes the reset's timers (its own and any retry timer), then the pending reset
+// (TPASS-150 AC3). The timers go
 // first: if deleting it fails, the error is returned and the reset stays pending, so the same
 // cancel can be sent again. ErrNotFound when that reset is no longer pending (completed or
 // cancelled); a timer already gone is not an error. store.ErrFiring when the timer has fired
@@ -186,8 +202,13 @@ func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingRese
 	if r.Firing {
 		return store.ErrFiring
 	}
-	if err := p.Timers.Delete(ctx, r.ScheduleName); err != nil {
-		return fmt.Errorf("reset timer not deleted: %w", err)
+	for _, name := range []string{r.ScheduleName, r.RetryTimer} {
+		if name == "" {
+			continue
+		}
+		if err := p.Timers.Delete(ctx, name); err != nil {
+			return fmt.Errorf("reset timer not deleted: %w", err)
+		}
 	}
 	return p.Store.CancelPendingReset(ctx, userID, r.ScheduleName)
 }
@@ -195,6 +216,7 @@ func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingRese
 // Claim takes a fired reset for completion: true only if the profile still holds the pending
 // reset with this schedule name, which is removed in the same step (a recovery reset is marked
 // firing instead), so a cancel that came first wins and a timer that fires twice completes once.
+// A reset still Unannounced is removed and not claimed.
 func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool, error) {
 	prof, err := p.profile(ctx, f.UserID)
 	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type ||
@@ -213,6 +235,11 @@ func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool,
 		err = p.Store.ClearPendingReset(ctx, f.UserID, f.ScheduleName)
 	}
 	if errors.Is(err, store.ErrNotFound) {
+		return store.PendingReset{}, false, nil
+	}
+	if err == nil && r.Unannounced {
+		// Its cancel email was never confirmed sent: the reset is dropped, not completed.
+		slog.ErrorContext(ctx, "unannounced reset dropped", "type", r.Type)
 		return store.PendingReset{}, false, nil
 	}
 	return r, err == nil, err

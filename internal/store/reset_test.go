@@ -43,6 +43,28 @@ func TestResetStoreContract(t *testing.T) {
 			if got.PendingReset == nil || *got.PendingReset != r || got.Slots.Master != "m" {
 				t.Fatalf("pending %+v", got)
 			}
+			if err := s.AnnouncePendingReset(ctx, "rs1", "other"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("announce another schedule: %v", err)
+			}
+			if err := s.ClearPendingReset(ctx, "rs1", r.ScheduleName); err != nil {
+				t.Fatal(err)
+			}
+			quiet := r
+			quiet.Unannounced, quiet.RetryTimer = true, r.ScheduleName+"-r1"
+			if err := s.StartPendingReset(ctx, "rs1", quiet); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "rs1"); got.PendingReset == nil || *got.PendingReset != quiet {
+				t.Fatalf("unannounced %+v", got.PendingReset)
+			}
+			if err := s.AnnouncePendingReset(ctx, "rs1", r.ScheduleName); err != nil {
+				t.Fatal(err)
+			}
+			want := quiet
+			want.Unannounced = false
+			if got, _ := s.GetProfile(ctx, "rs1"); got.PendingReset == nil || *got.PendingReset != want {
+				t.Fatalf("announced %+v", got.PendingReset)
+			}
 			if err := s.ClearPendingReset(ctx, "rs1", "other"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("clear another schedule: %v", err)
 			}

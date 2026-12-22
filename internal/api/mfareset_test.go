@@ -408,6 +408,100 @@ func TestMFAResetNeedsItsNotices(t *testing.T) {
 	}
 }
 
+// clickingNotes delivers each test note, then follows its cancel link at once, while the
+// request that sent it is still running.
+type clickingNotes struct {
+	store.Store
+	h      *Handler
+	t      *testing.T
+	status int
+}
+
+func (c *clickingNotes) PutTestNote(ctx context.Context, email, note string, now time.Time) error {
+	if err := c.Store.PutTestNote(ctx, email, note, now); err != nil {
+		return err
+	}
+	if i := strings.Index(note, "#"); i >= 0 {
+		c.status, _ = call(c.t, c.h, "POST /reset/cancel", `{"token":"`+note[i+1:]+`"}`, nil, nil)
+	}
+	return nil
+}
+
+// TPASS-150 AC1/AC3: the cancel link works the moment it is delivered, even before the
+// request that sent it has answered; the cancelled reset never completes.
+func TestMFAResetLinkWorksWhileTheRequestRuns(t *testing.T) {
+	h, mfa, timers := mfaHandler(t)
+	ctx := context.Background()
+	real := h.Store
+	clicker := &clickingNotes{Store: real, h: h, t: t}
+	h.Store = clicker
+	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, ""), nil, nil); s != http.StatusAccepted {
+		t.Fatalf("start: %d", s)
+	}
+	h.Store = real
+	if clicker.status != http.StatusOK {
+		t.Fatalf("link followed on arrival: %d", clicker.status)
+	}
+	var input []byte
+	for _, in := range timers.inputs {
+		input = in
+	}
+	if p, _ := real.GetProfile(ctx, userA); p.PendingReset != nil || len(timers.set) != 0 {
+		t.Fatalf("still pending: %+v, timers %v", p.PendingReset, timers.set)
+	}
+	if _, err := h.Invoke(ctx, input); err != nil || mfa.disabled != 0 {
+		t.Fatalf("cancelled reset completed: %v, disabled %d", err, mfa.disabled)
+	}
+}
+
+// A reset whose cancel email was never confirmed (the mark stayed) is dropped by its timer.
+func TestMFAResetUnannouncedIsDropped(t *testing.T) {
+	h, mfa, _ := mfaHandler(t)
+	ctx := context.Background()
+	r, _, err := h.Resets.Prepare(userA, reset.TypeMFA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Unannounced = true
+	if err := h.Resets.Begin(ctx, userA, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CompleteReset(ctx, reset.Fired{UserID: userA, Type: reset.TypeMFA, ScheduleName: r.ScheduleName}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := h.Store.GetProfile(ctx, userA); mfa.disabled != 0 || sessionCount(t, h) != 2 || p.PendingReset != nil {
+		t.Fatalf("unannounced reset: disabled %d, sessions %d, pending %+v", mfa.disabled, sessionCount(t, h), p.PendingReset)
+	}
+}
+
+// TPASS-150 AC3: a cancel during the retry wait deletes the retry timer too.
+func TestMFAResetCancelDeletesTheRetryTimer(t *testing.T) {
+	h, mfa, timers := mfaHandler(t)
+	ctx := context.Background()
+	if s, _ := call(t, h, "POST /mfa/reset", mfaBody(mfaEmail, rightHash, ""), nil, nil); s != http.StatusAccepted {
+		t.Fatal(s)
+	}
+	token := mfaNotes(t, h)[0][strings.Index(mfaNotes(t, h)[0], "#")+1:]
+	p, _ := h.Store.GetProfile(ctx, userA)
+	fired := reset.Fired{UserID: userA, Type: reset.TypeMFA, ScheduleName: p.PendingReset.ScheduleName}
+	delete(timers.set, fired.ScheduleName) // the timer ran and deleted itself
+	mfa.failDisable = true
+	if err := h.CompleteReset(ctx, fired); err == nil {
+		t.Fatal("failure not returned")
+	}
+	mfa.failDisable = false
+	p, _ = h.Store.GetProfile(ctx, userA)
+	if p.PendingReset == nil || p.PendingReset.RetryTimer == "" || len(timers.set) != 1 {
+		t.Fatalf("retry not set up: %+v, timers %v", p.PendingReset, timers.set)
+	}
+	if s, _ := call(t, h, "POST /reset/cancel", `{"token":"`+token+`"}`, nil, nil); s != http.StatusOK {
+		t.Fatalf("cancel: %d", s)
+	}
+	if len(timers.set) != 0 {
+		t.Fatalf("timers left after the cancel: %v", timers.set)
+	}
+}
+
 // The banner's cancel button, an instant reset cancelling a waiting one, and a timer that
 // cannot be set leaving nothing pending.
 func TestMFAResetCancelPaths(t *testing.T) {

@@ -35,6 +35,12 @@ type PendingReset struct {
 	// reset stays on the profile meanwhile, so a completion or a cancel still sees and removes
 	// it, and the ready step then finds it gone (ReadyPendingReset) instead of restoring it.
 	Firing bool `json:"-" dynamodbav:"firing,omitempty"`
+	// Unannounced: stored before its cancel email went out (so the link works as soon as it
+	// arrives) and not yet marked sent. A timer that finds it still set drops the reset
+	// instead of completing it: no reset completes without its email.
+	Unannounced bool `json:"-" dynamodbav:"unannounced,omitempty"`
+	// RetryTimer names the extra timer set after a failed completion; a cancel deletes it too.
+	RetryTimer string `json:"-" dynamodbav:"retryTimer,omitempty"`
 }
 
 // ReadyRecovery: a recovery without the authenticator is ready to finish at now (TLP-039).
@@ -44,6 +50,7 @@ func (r *PendingReset) ReadyRecovery(now time.Time) bool {
 	}
 	until, err := time.Parse(time.RFC3339, r.ReadyUntil)
 	return err == nil && now.Before(until)
+
 }
 
 // ResetState is part of the profile. RecoveryAttempts counts wrong recovery keys in a row;
@@ -79,6 +86,9 @@ type ResetStore interface {
 	// reset's timer has fired and its steps are running (Firing), so a cancel never reports a
 	// success while the timer still turns MFA off and ends sessions.
 	CancelPendingReset(ctx context.Context, userID, scheduleName string) error
+	// AnnouncePendingReset clears Unannounced on the pending reset with this schedule name;
+	// ErrNotFound when that reset is no longer pending (cancelled meanwhile).
+	AnnouncePendingReset(ctx context.Context, userID, scheduleName string) error
 	// AddRecoveryFailure counts one wrong recovery key. The MaxRecoveryAttempts-th in a row
 	// sets the block until now + RecoveryBlock and starts the count again; blocked is true
 	// only for the call that set it, so one email goes out.
@@ -156,6 +166,21 @@ func (m *Memory) CancelPendingReset(ctx context.Context, userID, scheduleName st
 		return ErrFiring
 	}
 	return m.ClearPendingReset(ctx, userID, scheduleName)
+
+}
+
+func (m *Memory) AnnouncePendingReset(_ context.Context, userID, scheduleName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[userID]
+	if !ok || p.PendingReset == nil || p.PendingReset.ScheduleName != scheduleName {
+		return ErrNotFound
+	}
+	r := *p.PendingReset
+	r.Unannounced = false
+	p.PendingReset = &r
+	m.profiles[userID] = p
+	return nil
 }
 
 func (m *Memory) AddRecoveryFailure(_ context.Context, userID string, now time.Time) (bool, error) {
@@ -258,6 +283,12 @@ func (d *Dynamo) CancelPendingReset(ctx context.Context, userID, scheduleName st
 		return ErrNotFound
 	}
 	return err
+
+}
+
+func (d *Dynamo) AnnouncePendingReset(ctx context.Context, userID, scheduleName string) error {
+	return d.updateProfile(ctx, userID, "REMOVE pendingReset.unannounced", "pendingReset.scheduleName = :name",
+		map[string]types.AttributeValue{":name": &types.AttributeValueMemberS{Value: scheduleName}})
 }
 
 // AddRecoveryFailure is one atomic ADD; the call that reaches the limit then sets the block
