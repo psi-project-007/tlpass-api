@@ -53,8 +53,8 @@ type Profile struct {
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	// RecoveryReplaced is set by the first new recovery key (TLP-040). From then on every
 	// confirmation must name its words (ConfirmRecoveryKey).
-	RecoveryReplaced bool `dynamodbav:"recoveryReplaced,omitempty"`
-	CreatedAt            string   `dynamodbav:"createdAt"`
+	RecoveryReplaced bool   `dynamodbav:"recoveryReplaced,omitempty"`
+	CreatedAt        string `dynamodbav:"createdAt"`
 }
 
 // Item is one encrypted entry (SK = ITEM#<id>). Only the dates, priority and version are plain.
