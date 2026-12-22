@@ -223,11 +223,11 @@ func (d *Dynamo) ConfirmRecoveryKey(ctx context.Context, userID, verifierHash, a
 		delete(vals, ":verifier")
 	}
 	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                 &d.Table,
-		Key:                       key(userPK(userID), profileSK),
-		UpdateExpression:          aws.String("SET recoveryConfirmedAt = :at"),
-		ConditionExpression:       aws.String(cond),
-		ExpressionAttributeValues: vals,
+		TableName:                           &d.Table,
+		Key:                                 key(userPK(userID), profileSK),
+		UpdateExpression:                    aws.String("SET recoveryConfirmedAt = :at"),
+		ConditionExpression:                 aws.String(cond),
+		ExpressionAttributeValues:           vals,
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 	})
 	var failed *types.ConditionalCheckFailedException
