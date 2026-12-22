@@ -55,8 +55,11 @@ type Profile struct {
 	Settings             Settings `dynamodbav:"settings"`
 	EmailVerifiedAt      string   `dynamodbav:"emailVerifiedAt,omitempty"`
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
-	CreatedAt            string   `dynamodbav:"createdAt"`
-	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
+	// RecoveryReplaced is set by the first new recovery key (TLP-040). From then on every
+	// confirmation must name its words (ConfirmRecoveryKey).
+	RecoveryReplaced bool    `dynamodbav:"recoveryReplaced,omitempty"`
+	CreatedAt        string  `dynamodbav:"createdAt"`
+	Lockout          Lockout `dynamodbav:"lockout,omitempty"`
 	// MasterPendingSetAt is when the pending master slot was stored; a change that started
 	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
@@ -144,6 +147,12 @@ type Store interface {
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
+	// ConfirmRecoveryKey sets recoveryConfirmedAt only while the stored verifier hash is still
+	// verifierHash: a confirmation of words that a later new key replaced is ErrConflict
+	// (TLP-040). verifierHash "" is a portal from before TLP-040 confirming the sign-up key: it
+	// is accepted only while no new key was ever made (ErrConflict after). ErrNotFound unless
+	// the vault is set up.
+	ConfirmRecoveryKey(ctx context.Context, userID, verifierHash, at string) error
 	// ReplaceRecovery sets a new recovery slot and verifier hash in one write and removes
 	// recoveryConfirmedAt (TLP-040); ErrNotFound unless the vault is set up. The same write
 	// deletes the RECOVERY record, so a recovery token the old words got stops working

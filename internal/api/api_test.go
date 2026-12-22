@@ -267,7 +267,7 @@ func TestProfileLifecycle(t *testing.T) {
 	if s, _ := call(t, h, "POST /profile", profileJSON, nil, userClaims); s != http.StatusConflict {
 		t.Errorf("second create: %d", s)
 	}
-	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, userClaims); s != http.StatusNoContent {
 		t.Errorf("confirm: %d", s)
 	}
 	_, body = call(t, h, "GET /profile", "", nil, userClaims)
