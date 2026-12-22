@@ -213,6 +213,36 @@ func (d *Dynamo) ConfirmRecovery(ctx context.Context, userID, at string) error {
 	return err
 }
 
+// ConfirmRecoveryKey is one conditional UpdateItem: the verifier hash must still be the one
+// confirmed, so a late confirmation of replaced words cannot clear the gate (TLP-040).
+func (d *Dynamo) ConfirmRecoveryKey(ctx context.Context, userID, verifierHash, at string) error {
+	cond := "attribute_exists(slots) AND recoveryVerifier = :verifier"
+	vals := map[string]types.AttributeValue{
+		":at":       &types.AttributeValueMemberS{Value: at},
+		":verifier": &types.AttributeValueMemberS{Value: verifierHash},
+	}
+	if verifierHash == "" {
+		cond = "attribute_exists(slots) AND attribute_not_exists(recoveryReplaced)"
+		delete(vals, ":verifier")
+	}
+	_, err := d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                           &d.Table,
+		Key:                                 key(userPK(userID), profileSK),
+		UpdateExpression:                    aws.String("SET recoveryConfirmedAt = :at"),
+		ConditionExpression:                 aws.String(cond),
+		ExpressionAttributeValues:           vals,
+		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	})
+	var failed *types.ConditionalCheckFailedException
+	if errors.As(err, &failed) {
+		if _, ok := failed.Item["slots"]; ok {
+			return ErrConflict
+		}
+		return ErrNotFound
+	}
+	return err
+}
+
 // ReplaceRecovery replaces the recovery slot and the verifier hash and removes
 // recoveryConfirmedAt in one UpdateItem, so the old words stop working at once (TLP-040).
 func (d *Dynamo) ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error {
@@ -221,12 +251,13 @@ func (d *Dynamo) ReplaceRecovery(ctx context.Context, userID, slot, verifierHash
 			{Update: &types.Update{
 				TableName:                &d.Table,
 				Key:                      key(userPK(userID), profileSK),
-				UpdateExpression:         aws.String("SET slots.#r = :slot, recoveryVerifier = :verifier REMOVE recoveryConfirmedAt"),
+				UpdateExpression:         aws.String("SET slots.#r = :slot, recoveryVerifier = :verifier, recoveryReplaced = :true REMOVE recoveryConfirmedAt"),
 				ConditionExpression:      aws.String("attribute_exists(slots)"),
 				ExpressionAttributeNames: map[string]string{"#r": "recovery"},
 				ExpressionAttributeValues: map[string]types.AttributeValue{
 					":slot":     &types.AttributeValueMemberS{Value: slot},
 					":verifier": &types.AttributeValueMemberS{Value: verifierHash},
+					":true":     &types.AttributeValueMemberBOOL{Value: true},
 				},
 			}},
 			// The old words' recovery attempt and its token end with them (TLP-038).
