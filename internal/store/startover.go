@@ -84,7 +84,7 @@ func (d *Dynamo) StartOver(ctx context.Context, userID, staleBefore string) erro
 	_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName: &d.Table,
 		Key:       key(userPK(userID), profileSK),
-		UpdateExpression: aws.String("REMOVE slots, recoveryVerifier, recoveryConfirmedAt, masterPendingSetAt, pendingReset, " +
+		UpdateExpression: aws.String("REMOVE slots, recoveryVerifier, recoveryConfirmedAt, masterPendingSetAt, masterPendingAuth, masterUnfinishedAuth, pendingReset, " +
 			"lockout, recoveryAttempts, recoveryBlockedUntil"),
 		ConditionExpression: aws.String("attribute_exists(PK)"),
 	})
