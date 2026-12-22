@@ -146,7 +146,7 @@ func (d *Dynamo) SetRecoveredMaster(ctx context.Context, userID, emailHash strin
 				TableName: &d.Table,
 				Key:       key(userPK(userID), profileSK),
 				UpdateExpression: aws.String("SET kdf = :kdf, slots.master = :slot " +
-					"REMOVE slots.masterPending, masterPendingSetAt, recoveryConfirmedAt"),
+					"REMOVE slots.masterPending, masterPendingSetAt, masterPendingAuth, masterUnfinishedAuth, recoveryConfirmedAt"),
 				// A running master password change keeps its pending slot (see StaleBefore).
 				ConditionExpression: aws.String("attribute_exists(slots) AND " +
 					"(attribute_not_exists(masterPendingSetAt) OR masterPendingSetAt < :stale)"),
@@ -232,6 +232,8 @@ func (m *Memory) SetRecoveredMaster(_ context.Context, userID, emailHash string,
 	}
 	p.KDF, p.Slots.Master, p.Slots.MasterPending = rm.KDF, rm.MasterSlot, ""
 	p.MasterPendingSetAt, p.RecoveryConfirmedAt = "", ""
+	// A master password change the recovery replaced is neither pending nor unfinished.
+	p.MasterPendingAuth, p.MasterUnfinishedAuth = "", ""
 	m.profiles[userID] = p
 	m.prelogins[emailHash] = rm.KDF
 	return nil
