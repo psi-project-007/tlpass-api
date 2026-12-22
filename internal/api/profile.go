@@ -40,6 +40,10 @@ type profileView struct {
 	// RecoveryKeyRequired is true until the recovery key is confirmed (TLP-037).
 	RecoveryKeyRequired bool   `json:"recoveryKeyRequired"`
 	EmailVerifiedAt     string `json:"emailVerifiedAt"`
+	// MasterChangeUnfinished: a master password change is master, but its other sessions
+	// may not have ended or its email may not have gone out. A sign-in with the new password
+	// finishes it through POST /profile/master-password/promote (TLP-007 AC3).
+	MasterChangeUnfinished bool `json:"masterChangeUnfinished,omitempty"`
 	// PendingReset is a timed reset waiting to complete (TLP-008): its type and completesAt,
 	// for the banner every logged-in session shows.
 	PendingReset *store.PendingReset `json:"pendingReset,omitempty"`
@@ -68,6 +72,7 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 	view.Slots.Master = p.Slots.Master
 	view.PendingReset = p.PendingReset
 	view.Slots.MasterPending = p.Slots.MasterPending
+	view.MasterChangeUnfinished = p.MasterUnfinishedAuth != ""
 	return jsonResponse(http.StatusOK, view)
 }
 
