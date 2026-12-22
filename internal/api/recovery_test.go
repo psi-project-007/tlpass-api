@@ -182,11 +182,14 @@ func TestStaleRecoveryConfirmationKeepsTheGate(t *testing.T) {
 	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusForbidden {
 		t.Fatalf("vault open before confirmation: %d", s)
 	}
-	// Flow A's confirmation arrives late, and confirmations without a verifier are refused.
-	if s, res := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verifierA), nil, userClaims); s != http.StatusConflict || res["error"] != "recovery_key_replaced" {
-		t.Errorf("stale confirmation: %d %v", s, res)
+	// Flow A's confirmation arrives late; a confirmation that names no words (the portal from
+	// before TLP-040) cannot confirm a replaced key either; malformed bodies are refused.
+	for _, stale := range []string{confirmJSON(verifierA), ""} {
+		if s, res := call(t, h, "POST /profile/recovery-confirmed", stale, nil, userClaims); s != http.StatusConflict || res["error"] != "recovery_key_replaced" {
+			t.Errorf("stale confirmation %q: %d %v", stale, s, res)
+		}
 	}
-	for _, bad := range []string{"", `{}`, `{"verifier":"short"}`, `{"verifier":"` + verifierB + `","extra":1}`} {
+	for _, bad := range []string{`{}`, `{"verifier":"short"}`, `{"verifier":"` + verifierB + `","extra":1}`} {
 		if s, _ := call(t, h, "POST /profile/recovery-confirmed", bad, nil, userClaims); s != http.StatusBadRequest {
 			t.Errorf("confirm %q: %d", bad, s)
 		}
@@ -203,5 +206,20 @@ func TestStaleRecoveryConfirmationKeepsTheGate(t *testing.T) {
 	}
 	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK {
 		t.Fatalf("vault after confirming B: %d", s)
+	}
+}
+
+// The deployed portal from before TLP-040 confirms its sign-up key with an empty body; that
+// still works while the account never had a new key, and only with the key it set up.
+func TestSignupConfirmationWithoutAVerifier(t *testing.T) {
+	h := unconfirmedHandler(t)
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("confirm: %d", s)
+	}
+	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK {
+		t.Fatalf("vault after confirming: %d", s)
+	}
+	if s, res := call(t, h, "POST /profile/recovery-confirmed", confirmJSON("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"), nil, userClaims); s != http.StatusConflict {
+		t.Errorf("other words: %d %v", s, res)
 	}
 }

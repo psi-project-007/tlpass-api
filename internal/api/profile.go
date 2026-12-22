@@ -108,13 +108,21 @@ type confirmRecoveryBody struct {
 // typed back the words with this verifier. It opens the vault routes only while those words
 // are still the stored recovery key: a late confirmation from a key that a newer one
 // replaced is 409 recovery_key_replaced and leaves the gate closed (TPASS-217 AC2).
+//
+// An empty body is the deployed portal from before TLP-040 confirming its sign-up key, kept
+// so that portal works until it is replaced: it is accepted only while the account never
+// had a new key, so it can never confirm a replacement.
 func (h *Handler) confirmRecovery(ctx context.Context, req request, user string) response {
-	var body confirmRecoveryBody
-	if !decode(req, &body) || !verifier.MatchString(body.Verifier) {
-		return errorResponse(http.StatusBadRequest, "invalid_recovery_key")
+	verifierHash := ""
+	if req.Body != "" {
+		var body confirmRecoveryBody
+		if !decode(req, &body) || !verifier.MatchString(body.Verifier) {
+			return errorResponse(http.StatusBadRequest, "invalid_recovery_key")
+		}
+		sum := sha256.Sum256([]byte(body.Verifier))
+		verifierHash = hex.EncodeToString(sum[:])
 	}
-	sum := sha256.Sum256([]byte(body.Verifier))
-	err := h.Store.ConfirmRecoveryKey(ctx, user, hex.EncodeToString(sum[:]), h.now())
+	err := h.Store.ConfirmRecoveryKey(ctx, user, verifierHash, h.now())
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
 	}

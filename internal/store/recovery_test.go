@@ -35,7 +35,8 @@ func TestReplaceRecoveryContract(t *testing.T) {
 			if err := s.CreateProfile(ctx, user, hash, p); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ConfirmRecovery(ctx, user, "2026-12-18T09:05:00Z"); err != nil {
+			// Before any new key, an unnamed confirmation (older portal) is the sign-up key's.
+			if err := s.ConfirmRecoveryKey(ctx, user, "", "2026-12-18T09:05:00Z"); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.ReplaceRecovery(ctx, user, newSlot, "new-hash"); err != nil {
@@ -52,8 +53,10 @@ func TestReplaceRecoveryContract(t *testing.T) {
 				t.Errorf("other fields changed: %+v", got)
 			}
 			// A confirmation of the replaced words leaves the new key unconfirmed (TLP-040).
-			if err := s.ConfirmRecoveryKey(ctx, user, "old-hash", "2026-12-18T09:10:00Z"); !errors.Is(err, ErrConflict) {
-				t.Fatalf("stale confirm: %v", err)
+			for _, stale := range []string{"old-hash", ""} {
+				if err := s.ConfirmRecoveryKey(ctx, user, stale, "2026-12-18T09:10:00Z"); !errors.Is(err, ErrConflict) {
+					t.Fatalf("stale confirm %q: %v", stale, err)
+				}
 			}
 			if got, _ := s.GetProfile(ctx, user); got.RecoveryConfirmedAt != "" {
 				t.Fatalf("stale confirm set %q", got.RecoveryConfirmedAt)

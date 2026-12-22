@@ -114,7 +114,7 @@ func (m *Memory) ConfirmRecoveryKey(_ context.Context, userID, verifierHash, at 
 	if !ok || p.Slots.Recovery == "" {
 		return ErrNotFound
 	}
-	if p.RecoveryVerifierHash != verifierHash {
+	if (verifierHash == "" && p.RecoveryReplaced) || (verifierHash != "" && p.RecoveryVerifierHash != verifierHash) {
 		return ErrConflict
 	}
 	p.RecoveryConfirmedAt = at
@@ -132,6 +132,7 @@ func (m *Memory) ReplaceRecovery(_ context.Context, userID, slot, verifierHash s
 	p.Slots.Recovery = slot
 	p.RecoveryVerifierHash = verifierHash
 	p.RecoveryConfirmedAt = ""
+	p.RecoveryReplaced = true
 	m.profiles[userID] = p
 	return nil
 }
