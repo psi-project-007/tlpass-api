@@ -50,11 +50,21 @@ func (h *Handler) recentSignIn(req request) bool {
 // touched: only the master slot changes. The steps keep Cognito and the slot in step:
 //
 //  1. the new slot is saved as slots.masterPending;
-//  2. Cognito gets the new Auth Hash (a failure removes the pending slot: nothing changed);
-//  3. the pending slot is promoted to slots.master. If that fails, Cognito is set back to the
-//     old Auth Hash and the pending slot removed, so the old password works; if that rollback
-//     fails too, the pending slot stays, and a login with the new password unwraps it and
-//     finishes the change (POST /profile/master-password/promote).
+//  2. Cognito gets the new Auth Hash;
+//  3. the pending slot is promoted to slots.master.
+//
+// A remote write that answers with an error may still have been applied (its answer was
+// lost), so a failure is never taken to mean "nothing changed" (TPASS-145 AC2):
+//
+//   - Cognito step failed: Cognito may hold either Auth Hash. Cognito is set back to the old
+//     one; only once that is confirmed is the pending slot removed. Otherwise the pending slot
+//     stays, so the old password opens slots.master and the new one opens the pending slot
+//     (a login with it finishes the change: POST /profile/master-password/promote).
+//   - Promote failed: the profile is read again. If it shows the new slot as master, the
+//     promote was applied and the change finishes normally. Only when it shows the slot still
+//     pending is Cognito set back and the slot removed, as above. If the profile cannot be
+//     read, nothing is undone: Cognito keeps the new Auth Hash, which opens the new slot
+//     whether it is master or still pending.
 //
 // Then every other session record of the account is deleted (their next call gets 401) and
 // the address in the token is told. The KDF settings stay as they are (they must match).
@@ -106,36 +116,50 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 		return internal(err)
 	}
 	if err := h.Passwords.SetPassword(ctx, user, body.AuthHash); err != nil {
-		if cerr := h.Store.ClearPendingMaster(ctx, user, body.MasterSlot); cerr != nil {
-			slog.Error("master password: pending slot left after a Cognito failure", "err", cerr)
-		}
-		slog.Error("master password: Cognito refused the new password", "err", err)
+		slog.Error("master password: Cognito step failed, it may hold either password", "err", err)
+		h.rollBackMasterChange(ctx, user, body)
 		return errorResponse(http.StatusInternalServerError, "change_failed")
 	}
 	if fault {
 		err = errors.New("fault injected after the Cognito step")
 	} else {
+		// ErrNotFound when the slot is no longer pending: a promote whose answer was lost, or a
+		// login that finished the change first. The profile below tells.
 		err = h.Store.PromotePendingMaster(ctx, user, body.MasterSlot)
-		if errors.Is(err, store.ErrNotFound) {
-			// A login with the new password may have promoted this slot already (it is shown
-			// as pending while the change runs): then the change is done, not failed.
-			if p, perr := h.Store.GetProfile(ctx, user); perr == nil && p.Slots.Master == body.MasterSlot {
-				err = nil
-			}
-		}
 	}
 	if err != nil {
-		slog.Error("master password: slot not promoted", "err", err)
-		if rerr := h.Passwords.SetPassword(ctx, user, body.OldAuthHash); rerr != nil {
-			// Cognito keeps the new Auth Hash; the pending slot lets the new password in.
-			slog.Error("master password: rollback failed, the pending slot stays", "err", rerr)
-		} else if cerr := h.Store.ClearPendingMaster(ctx, user, body.MasterSlot); cerr != nil {
-			// Harmless: the new password no longer logs in, so nothing opens this slot.
-			slog.Error("master password: pending slot left after a rollback", "err", cerr)
+		slog.Error("master password: promote failed", "err", err)
+		// The promote may have been applied with its answer lost: the profile says which.
+		now, gerr := h.Store.GetProfile(ctx, user)
+		switch {
+		case gerr == nil && now.Slots.Master == body.MasterSlot:
+			err = nil // applied: the change is done
+		case gerr == nil && now.Slots.MasterPending == body.MasterSlot:
+			h.rollBackMasterChange(ctx, user, body)
+			return errorResponse(http.StatusInternalServerError, "change_failed")
+		default:
+			// Unknown, or the slot is gone: Cognito keeps the new Auth Hash, which opens the
+			// new slot as master or as pending.
+			slog.Error("master password: promote outcome unknown, Cognito keeps the new password", "err", gerr)
+			return errorResponse(http.StatusInternalServerError, "change_failed")
 		}
-		return errorResponse(http.StatusInternalServerError, "change_failed")
 	}
 	return h.finishMasterChange(ctx, req, user, email)
+}
+
+// rollBackMasterChange undoes a change that may have reached Cognito but whose slot is not
+// master: Cognito is set back to the old Auth Hash, and only when that is confirmed is the
+// pending slot removed. A rollback that fails (or whose answer is lost) leaves the pending slot,
+// so whichever Auth Hash Cognito holds still opens a slot.
+func (h *Handler) rollBackMasterChange(ctx context.Context, user string, body masterPasswordBody) {
+	if err := h.Passwords.SetPassword(ctx, user, body.OldAuthHash); err != nil {
+		slog.Error("master password: rollback failed, the pending slot stays", "err", err)
+		return
+	}
+	if err := h.Store.ClearPendingMaster(ctx, user, body.MasterSlot); err != nil {
+		// Harmless: the new password no longer logs in, so nothing opens this slot.
+		slog.Error("master password: pending slot left after a rollback", "err", err)
+	}
 }
 
 // changeStale is how old a pending master slot must be before another change may replace it:
