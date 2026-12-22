@@ -57,9 +57,9 @@ type Profile struct {
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
 	// RecoveryReplaced is set by the first new recovery key (TLP-040). From then on every
 	// confirmation must name its words (ConfirmRecoveryKey).
-	RecoveryReplaced bool `dynamodbav:"recoveryReplaced,omitempty"`
-	CreatedAt            string   `dynamodbav:"createdAt"`
-	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
+	RecoveryReplaced bool    `dynamodbav:"recoveryReplaced,omitempty"`
+	CreatedAt        string  `dynamodbav:"createdAt"`
+	Lockout          Lockout `dynamodbav:"lockout,omitempty"`
 	// MasterPendingSetAt is when the pending master slot was stored; a change that started
 	// more than a minute before is treated as stopped half-way (TLP-007).
 	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
