@@ -162,12 +162,24 @@ func (p *Pending) Retry(ctx context.Context, f Fired, r store.PendingReset) erro
 	at := p.Now().UTC().Truncate(time.Second).Add(RetryAfter)
 	input, _ := json.Marshal(Event{Reset: &f})
 	name := f.ScheduleName + "-r" + strconv.FormatInt(at.Unix(), 36)
-	timerErr := p.Timers.Create(ctx, name, at, input)
+	var timerErr error
+	// At most one retry timer at a time: an earlier one (an event delivered again, or the retry
+	// timer itself failing) is deleted first. If it cannot be deleted it stays the reset's
+	// retry timer and no new one is made.
+	if r.RetryTimer != "" && r.RetryTimer != name {
+		if err := p.Timers.Delete(ctx, r.RetryTimer); err != nil {
+			timerErr = fmt.Errorf("earlier retry timer not deleted: %w", err)
+		}
+	}
 	if timerErr == nil {
-		r.RetryTimer = name
+		if timerErr = p.Timers.Create(ctx, name, at, input); timerErr == nil {
+			r.RetryTimer = name
+		} else {
+			r.RetryTimer = ""
+		}
 	}
 	if err := p.Restore(ctx, f.UserID, r); err != nil {
-		if timerErr == nil {
+		if r.RetryTimer == name {
 			// Nothing to retry: the timer would find no pending reset anyway.
 			if delErr := p.Timers.Delete(ctx, name); delErr != nil {
 				slog.ErrorContext(ctx, "retry timer left without a reset", "error", delErr)
