@@ -76,6 +76,24 @@ func TestMasterStoreContract(t *testing.T) {
 			if err := s.PromotePendingMaster(ctx, "mp1", "d"); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("promote twice: %v", err)
 			}
+			// The promote marks the change unfinished with its Auth Hash, until its finish.
+			if got.MasterUnfinishedAuth != "auth-d" {
+				t.Fatalf("unfinished mark %q", got.MasterUnfinishedAuth)
+			}
+			if err := s.FinishMasterChange(ctx, "mp1", "auth-x"); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.GetProfile(ctx, "mp1"); got.MasterUnfinishedAuth != "auth-d" {
+				t.Fatalf("another change's finish removed the mark: %+v", got)
+			}
+			for i := 0; i < 2; i++ {
+				if err := s.FinishMasterChange(ctx, "mp1", "auth-d"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, _ := s.GetProfile(ctx, "mp1"); got.MasterUnfinishedAuth != "" {
+				t.Fatalf("mark left: %+v", got)
+			}
 		})
 	}
 }
