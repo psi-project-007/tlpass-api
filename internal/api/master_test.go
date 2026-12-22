@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"testing"
@@ -22,10 +23,33 @@ const (
 	kdfJSON  = `{"type":"argon2id","memory":64,"iterations":3,"parallelism":4}`
 )
 
-// fakeCognito records the passwords set and fails the calls listed in fail (1-based).
+// fakeCognito records the passwords set and fails the calls listed in fail (1-based). A failed
+// call listed in lost was applied all the same: only its answer was lost.
 type fakeCognito struct {
 	set  []string
 	fail map[int]bool
+	lost map[int]bool
+}
+
+// holds is the Auth Hash Cognito accepts after the calls so far (oldHash before any).
+func (f *fakeCognito) holds() string {
+	held := oldHash
+	for i, h := range f.set {
+		if !f.fail[i+1] || f.lost[i+1] {
+			held = h
+		}
+	}
+	return held
+}
+
+// loginWorks: the password Cognito accepts opens the master slot or the pending slot (which
+// that login then promotes), so the account keeps a working login (TPASS-145 AC2).
+func loginWorks(t *testing.T, h *Handler, cognito *fakeCognito) {
+	t.Helper()
+	slot := map[string]string{oldHash: oldSlot, newHash: newSlot2}[cognito.holds()]
+	if p := profileOf(t, h); p.Slots.Master != slot && p.Slots.MasterPending != slot {
+		t.Errorf("Cognito holds %.4s…, which opens neither slot of %+v", cognito.holds(), p)
+	}
 }
 
 func (f *fakeCognito) SetPassword(_ context.Context, _, hash string) error {
@@ -43,7 +67,7 @@ func masterHandler(t *testing.T) (*Handler, *fakeCognito) {
 	ctx := context.Background()
 	h := newHandler()
 	h.TestInbox, h.FaultSwitch = true, true
-	cognito := &fakeCognito{fail: map[int]bool{}}
+	cognito := &fakeCognito{fail: map[int]bool{}, lost: map[int]bool{}}
 	h.Passwords = cognito
 	hash := store.EmailHash("mp@example.test")
 	if err := h.Store.CreateSignup(ctx, userA, hash, "2026-12-09T09:00:00Z", store.Verification{CodeHash: "h"}); err != nil {
@@ -458,4 +482,77 @@ func basisOf(t *testing.T, h *Handler) store.MasterBasis {
 	t.Helper()
 	p := profileOf(t, h)
 	return store.MasterBasis{KDF: p.KDF, Master: p.Slots.Master}
+}
+
+// lostPromote applies the promote but answers with an error, as when its answer is lost.
+// With readFails, every profile read after that fails too.
+type lostPromote struct {
+	store.Store
+	readFails bool
+	promoted  *bool
+}
+
+func (l lostPromote) PromotePendingMaster(ctx context.Context, user, slot string) error {
+	if err := l.Store.PromotePendingMaster(ctx, user, slot); err != nil {
+		return err
+	}
+	*l.promoted = true
+	return errors.New("connection reset")
+}
+
+func (l lostPromote) GetProfile(ctx context.Context, user string) (store.Profile, error) {
+	if l.readFails && *l.promoted {
+		return store.Profile{}, errors.New("table unavailable")
+	}
+	return l.Store.GetProfile(ctx, user)
+}
+
+// TPASS-145 AC2 (review of 2e861f1): a remote write whose answer is lost. Every outcome keeps
+// a password that Cognito accepts and that opens a slot.
+func TestMasterPasswordLostAnswers(t *testing.T) {
+	t.Run("Cognito took the new hash, answer lost, rollback works", func(t *testing.T) {
+		h, cognito := masterHandler(t)
+		cognito.fail[1], cognito.lost[1] = true, true
+		if s, _ := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusInternalServerError {
+			t.Fatalf("change: %d", s)
+		}
+		if cognito.holds() != oldHash || profileOf(t, h).Slots.MasterPending != "" {
+			t.Errorf("Cognito %v, profile %+v", cognito.set, profileOf(t, h))
+		}
+		loginWorks(t, h, cognito)
+	})
+	t.Run("Cognito took the new hash, answer lost, rollback fails", func(t *testing.T) {
+		h, cognito := masterHandler(t)
+		cognito.fail[1], cognito.lost[1], cognito.fail[2] = true, true, true
+		call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0))
+		if p := profileOf(t, h); p.Slots.Master != oldSlot || p.Slots.MasterPending != newSlot2 {
+			t.Fatalf("pending slot not kept: %+v", p)
+		}
+		loginWorks(t, h, cognito)
+	})
+	t.Run("Cognito refused, rollback answer lost", func(t *testing.T) {
+		h, cognito := masterHandler(t)
+		cognito.fail[1], cognito.fail[2], cognito.lost[2] = true, true, true
+		call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0))
+		loginWorks(t, h, cognito)
+	})
+	for _, readFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("promote applied, answer lost, profile read fails %v", readFails), func(t *testing.T) {
+			h, cognito := masterHandler(t)
+			base, promoted := h.Store, false
+			h.Store = lostPromote{base, readFails, &promoted}
+			s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0))
+			if !readFails && (s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2) {
+				t.Fatalf("change: %d %v", s, res)
+			}
+			if readFails && s != http.StatusInternalServerError {
+				t.Fatalf("change: %d %v", s, res)
+			}
+			if len(cognito.set) != 1 || cognito.holds() != newHash {
+				t.Errorf("Cognito rolled back over an applied promote: %v", cognito.set)
+			}
+			h.Store = base
+			loginWorks(t, h, cognito)
+		})
+	}
 }
