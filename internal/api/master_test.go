@@ -199,7 +199,7 @@ func TestMasterPasswordChange(t *testing.T) {
 		t.Errorf("pending slot shown after a full change: %v", res)
 	}
 	p := profileOf(t, h)
-	if p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" || p.MasterPendingAuth != "" || p.Slots.Recovery != oldSlot {
+	if p.Slots.Master != newSlot2 || p.Slots.MasterPending != "" || p.MasterPendingSetAt != "" || p.MasterPendingAuth != "" || p.MasterUnfinishedAuth != "" || p.Slots.Recovery != oldSlot {
 		t.Errorf("profile %+v", p)
 	}
 	if len(cognito.set) != 1 || cognito.set[0] != newHash {
@@ -554,5 +554,72 @@ func TestMasterPasswordLostAnswers(t *testing.T) {
 			h.Store = base
 			loginWorks(t, h, cognito)
 		})
+	}
+}
+
+// TPASS-145 AC3 (review of cdd9b33): the promote is applied but its answer is lost and the
+// profile cannot be read, so the change answers 500 before ending the other sessions or
+// sending the email. The profile marks the change unfinished, and a promote with the new
+// Auth Hash (the portal's next step, or the next login) finishes it.
+func TestMasterPasswordFinishAfterALostPromote(t *testing.T) {
+	h, cognito := masterHandler(t)
+	base, promoted := h.Store, false
+	h.Store = lostPromote{base, true, &promoted}
+	if s, _ := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusInternalServerError {
+		t.Fatalf("change: %d", s)
+	}
+	h.Store = base
+	loginWorks(t, h, cognito)
+	if len(liveSessions(t, h)) != 3 || len(notes(t, h)) != 0 {
+		t.Fatal("finished without an answer")
+	}
+	if s, res := call(t, h, "GET /profile", "", nil, masterClaims(0)); s != http.StatusOK || res["masterChangeUnfinished"] != true {
+		t.Fatalf("profile: %d %v", s, res)
+	}
+	// Only the change's own Auth Hash finishes it, and only from a recent sign-in.
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(oldHash), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "nothing_pending" {
+		t.Fatalf("finish with the old hash: %d %v", s, res)
+	}
+	if s, _ := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(3600)); s != http.StatusForbidden {
+		t.Fatalf("finish with an old sign-in: %d", s)
+	}
+	if len(liveSessions(t, h)) != 3 {
+		t.Fatal("sessions ended by a refused finish")
+	}
+	s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0))
+	if s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 || res["masterChangeUnfinished"] != nil {
+		t.Fatalf("finish: %d %v", s, res)
+	}
+	if ids := liveSessions(t, h); len(ids) != 1 || ids[0] != "jti-here" {
+		t.Errorf("sessions left %v", ids)
+	}
+	if n := notes(t, h); len(n) != 1 || n[0] != masterChangedSubject {
+		t.Errorf("notes %v", n)
+	}
+	if len(cognito.set) != 1 {
+		t.Errorf("Cognito %v", cognito.set)
+	}
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusConflict {
+		t.Errorf("second finish: %d %v", s, res)
+	}
+}
+
+// A finish that could not end the sessions or send the email keeps the mark, so it runs again.
+func TestMasterPasswordUnfinishedUntilBothStepsAreDone(t *testing.T) {
+	h, _ := masterHandler(t)
+	base := h.Store
+	h.Store = failingFinish{base}
+	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["masterChangeUnfinished"] != true {
+		t.Fatalf("change: %d %v", s, res)
+	}
+	h.Store = base
+	if s, res := call(t, h, "POST /profile/master-password/promote", promoteJSON(newHash), nil, masterClaims(0)); s != http.StatusOK || res["incomplete"] != nil || res["masterChangeUnfinished"] != nil {
+		t.Fatalf("finish: %d %v", s, res)
+	}
+	if ids := liveSessions(t, h); len(ids) != 1 {
+		t.Errorf("sessions left %v", ids)
+	}
+	if p := profileOf(t, h); p.MasterUnfinishedAuth != "" {
+		t.Errorf("mark left: %+v", p)
 	}
 }

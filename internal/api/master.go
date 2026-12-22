@@ -144,7 +144,7 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 			return errorResponse(http.StatusInternalServerError, "change_failed")
 		}
 	}
-	return h.finishMasterChange(ctx, req, user, email)
+	return h.finishMasterChange(ctx, req, user, email, pendingAuth(body.AuthHash))
 }
 
 // rollBackMasterChange undoes a change that may have reached Cognito but whose slot is not
@@ -169,8 +169,10 @@ const changeStale = time.Minute
 // finishMasterChange ends every other session and sends the email, once the new slot is the
 // master slot. Each is tried again before it is given up. The change itself stands either way,
 // so the answer is still the profile, with "incomplete" naming what did not happen
-// ("sessions", "email"), for the portal to tell the user.
-func (h *Handler) finishMasterChange(ctx context.Context, req request, user, email string) response {
+// ("sessions", "email"), for the portal to tell the user. Once both are done, the change's
+// unfinished mark (auth, set by the promote) is removed; until then GET /profile shows
+// masterChangeUnfinished and POST /profile/master-password/promote runs this again (AC3).
+func (h *Handler) finishMasterChange(ctx context.Context, req request, user, email, auth string) response {
 	var incomplete []string
 	var err error
 	for try := 0; try < 3; try++ {
@@ -189,6 +191,12 @@ func (h *Handler) finishMasterChange(ctx context.Context, req request, user, ema
 		if err != nil {
 			slog.Error("master password email failed", "err", err)
 			incomplete = append(incomplete, "email")
+		}
+	}
+	if len(incomplete) == 0 {
+		if err := h.Store.FinishMasterChange(ctx, user, auth); err != nil {
+			// The finish runs again at the next promote; it only repeats what is done.
+			slog.Error("master password: unfinished mark left", "err", err)
 		}
 	}
 	res := h.getProfile(ctx, req, user)
@@ -234,7 +242,9 @@ type promoteBody struct {
 }
 
 // promoteMasterPassword is POST /profile/master-password/promote: it finishes a change that
-// stopped half-way, after a login with the new password opened slots.masterPending. The body
+// stopped half-way, after a login with the new password opened slots.masterPending. A change
+// whose slot is master already but whose finish was lost (masterChangeUnfinished) is finished
+// here too: the other sessions end and the email goes out (AC3). The body
 // names that password's Auth Hash, which must be the one the change gave Cognito (409
 // nothing_pending otherwise, or when no slot is pending). The sign-in must be fresh (403
 // reauth_required), as for the change itself.
@@ -268,6 +278,11 @@ func (h *Handler) promoteMasterPassword(ctx context.Context, req request, user s
 		return internal(err)
 	}
 	slot, auth := p.Slots.MasterPending, pendingAuth(body.AuthHash)
+	if slot == "" && p.MasterUnfinishedAuth != "" && p.MasterUnfinishedAuth == auth {
+		// The change is master already, but its finish was lost (the promote's answer, the
+		// sessions or the email): it runs again.
+		return h.finishMasterChange(ctx, req, user, claim(req, "email"), auth)
+	}
 	if slot == "" || p.MasterPendingAuth != auth {
 		return errorResponse(http.StatusConflict, "nothing_pending")
 	}
@@ -297,7 +312,7 @@ func (h *Handler) promoteMasterPassword(ctx context.Context, req request, user s
 	if err != nil {
 		return internal(err)
 	}
-	return h.finishMasterChange(ctx, req, user, claim(req, "email"))
+	return h.finishMasterChange(ctx, req, user, claim(req, "email"), auth)
 }
 
 const masterChangedSubject = "Your TLPass master password was changed"
