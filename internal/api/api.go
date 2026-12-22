@@ -34,6 +34,11 @@ type Handler struct {
 	// TestInbox turns on GET /test-inbox, which returns the last code sent to a reserved
 	// .test address. Only dev and local runs set it, never production.
 	TestInbox bool
+	// Passwords sets the Cognito password for a master password change (TLP-007).
+	Passwords Passwords
+	// FaultSwitch lets a change to a .test address ask for a failure after the Cognito step.
+	// Only dev (FAULT_AFTER_COGNITO=on) and local runs turn it on, never production.
+	FaultSwitch bool
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -74,6 +79,10 @@ var routes = map[string]route{
 	"GET /sessions":                    (*Handler).listSessions,
 	"DELETE /sessions/{id}":            (*Handler).endOneSession,
 	"DELETE /sessions":                 (*Handler).endOtherSessions,
+
+	// TLP-007 master password change.
+	"PUT /profile/master-password":          (*Handler).changeMasterPassword,
+	"POST /profile/master-password/promote": (*Handler).promoteMasterPassword,
 }
 
 // Handle is the Lambda entry point. Whatever a route returns, the response goes out with

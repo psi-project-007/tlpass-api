@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
-	"strconv"
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/store"
@@ -32,11 +31,19 @@ type profileView struct {
 	KDF   store.KDF `json:"kdf"`
 	Slots struct {
 		Master string `json:"master"`
+		// MasterPending is a new master slot from a change that is running or stopped
+		// half-way (TLP-007): a login whose password fails Master tries it, and opens it only
+		// if Cognito took that password.
+		MasterPending string `json:"masterPending,omitempty"`
 	} `json:"slots"`
 	Settings store.Settings `json:"settings"`
 	// RecoveryKeyRequired is true until the recovery key is confirmed (TLP-037).
 	RecoveryKeyRequired bool   `json:"recoveryKeyRequired"`
 	EmailVerifiedAt     string `json:"emailVerifiedAt"`
+	// MasterChangeUnfinished: a master password change is master, but its other sessions
+	// may not have ended or its email may not have gone out. A sign-in with the new password
+	// finishes it through POST /profile/master-password/promote (TLP-007 AC3).
+	MasterChangeUnfinished bool `json:"masterChangeUnfinished,omitempty"`
 }
 
 // validKDF refuses an unknown type or anything below the tlpass-crypto minimums (DEC-019).
@@ -60,6 +67,8 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 		EmailVerifiedAt:     p.EmailVerifiedAt,
 	}
 	view.Slots.Master = p.Slots.Master
+	view.Slots.MasterPending = p.Slots.MasterPending
+	view.MasterChangeUnfinished = p.MasterUnfinishedAuth != ""
 	return jsonResponse(http.StatusOK, view)
 }
 
@@ -180,8 +189,7 @@ type recoveryKeyBody struct {
 // token's address says the key changed; a token without an email claim gets 400
 // id_token_required.
 func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user string) response {
-	authTime, err := strconv.ParseInt(claim(req, "auth_time"), 10, 64)
-	if err != nil || h.Now().Sub(time.Unix(authTime, 0)) > reauthWindow {
+	if !h.recentSignIn(req) {
 		return errorResponse(http.StatusForbidden, "reauth_required")
 	}
 	// The change email goes to the ID token's address, so a token without one is refused
@@ -195,7 +203,7 @@ func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user stri
 		return errorResponse(http.StatusBadRequest, "invalid_recovery_key")
 	}
 	sum := sha256.Sum256([]byte(body.Verifier))
-	err = h.Store.ReplaceRecovery(ctx, user, body.RecoverySlot, hex.EncodeToString(sum[:]))
+	err := h.Store.ReplaceRecovery(ctx, user, body.RecoverySlot, hex.EncodeToString(sum[:]))
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
 	}
