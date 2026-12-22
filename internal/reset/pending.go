@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/store"
@@ -82,6 +83,17 @@ var ErrPending = store.ErrExists
 // pending gives ErrPending, an account being deleted store.ErrClosed. When the timer cannot be
 // set, the record is removed again.
 func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingReset, string, error) {
+	r, token, err := p.Prepare(userID, typ)
+	if err != nil {
+		return store.PendingReset{}, "", err
+	}
+	return r, token, p.Begin(ctx, userID, r)
+}
+
+// Prepare makes a reset of this type and its cancel token without storing anything, so the
+// cancel email can be sent before the reset begins (a reset nobody was told about must not
+// run).
+func (p *Pending) Prepare(userID, typ string) (store.PendingReset, string, error) {
 	secret := make([]byte, 32)
 	nonce := make([]byte, 4)
 	if _, err := rand.Read(secret); err != nil {
@@ -93,7 +105,7 @@ func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingR
 	token := base64.RawURLEncoding.EncodeToString(secret)
 	now := p.Now().UTC().Truncate(time.Second)
 	at := now.Add(p.wait())
-	r := store.PendingReset{
+	return store.PendingReset{
 		Type: typ,
 		// Named after the type and the user; the nonce keeps a later reset from answering to
 		// an older timer.
@@ -101,16 +113,25 @@ func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingR
 		StartedAt:       now.Format(time.RFC3339),
 		CompletesAt:     at.Format(time.RFC3339),
 		CancelTokenHash: hashToken(token),
+	}, token, nil
+}
+
+// Begin stores a prepared reset and sets its timer. A reset already pending gives
+// ErrPending. When the timer cannot be set, the record is removed again.
+func (p *Pending) Begin(ctx context.Context, userID string, r store.PendingReset) error {
+	at, err := time.Parse(time.RFC3339, r.CompletesAt)
+	if err != nil {
+		return err
 	}
 	if err := p.Store.StartPendingReset(ctx, userID, r); err != nil {
-		return store.PendingReset{}, "", err
+		return err
 	}
-	input, _ := json.Marshal(Event{Reset: &Fired{UserID: userID, Type: typ, ScheduleName: r.ScheduleName}})
+	input, _ := json.Marshal(Event{Reset: &Fired{UserID: userID, Type: r.Type, ScheduleName: r.ScheduleName}})
 	if err := p.Timers.Create(ctx, r.ScheduleName, at, input); err != nil {
 		if clearErr := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); clearErr != nil {
 			slog.ErrorContext(ctx, "pending reset without a timer", "error", clearErr)
 		}
-		return store.PendingReset{}, "", err
+		return err
 	}
 	// An account deletion that read the profile before this reset was stored cancels a timer
 	// that may not exist yet. Its fence went up before that read, so a check after the timer is
@@ -127,9 +148,23 @@ func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingR
 		if err == nil {
 			err = store.ErrClosed
 		}
-		return store.PendingReset{}, "", err
+		return err
 	}
-	return r, token, nil
+	return nil
+}
+
+// RetryAfter is how long a reset whose completion failed waits before its timer fires again.
+const RetryAfter = 15 * time.Minute
+
+// Retry sets one more timer for a claimed reset that was put back after its completion
+// failed, so completion is tried again even after the Lambda's own retries of the event run
+// out. The timer has its own name (the reset's timer may still exist while it runs) but
+// carries the reset's schedule name, so a cancel or a completion in between makes it do
+// nothing.
+func (p *Pending) Retry(ctx context.Context, f Fired) error {
+	at := p.Now().UTC().Truncate(time.Second).Add(RetryAfter)
+	input, _ := json.Marshal(Event{Reset: &f})
+	return p.Timers.Create(ctx, f.ScheduleName+"-r"+strconv.FormatInt(at.Unix(), 36), at, input)
 }
 
 // TokenMatches compares the SHA-256 of a cancel token with the stored hash in constant time.
