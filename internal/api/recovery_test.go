@@ -37,7 +37,7 @@ func unconfirmedHandler(t *testing.T) *Handler {
 	if err := h.Store.VerifyEmail(ctx, userA, "h", 5, "2026-12-09T09:30:00Z"); err != nil {
 		t.Fatal(err)
 	}
-	p := store.Profile{KDF: store.DefaultKDF, Slots: store.Slots{Master: slot, Recovery: slot}, RecoveryVerifierHash: "old", Settings: store.DefaultSettings, CreatedAt: "2026-12-09T09:00:00Z"}
+	p := store.Profile{KDF: store.DefaultKDF, Slots: store.Slots{Master: slot, Recovery: slot}, RecoveryVerifierHash: verifierHash(verif), Settings: store.DefaultSettings, CreatedAt: "2026-12-09T09:00:00Z"}
 	if err := h.Store.CreateProfile(ctx, userA, hash, p); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestVaultRoutesWaitForTheRecoveryKey(t *testing.T) {
 	if s, body := call(t, h, "GET /profile", "", nil, userClaims); s != http.StatusOK || body["recoveryKeyRequired"] != true {
 		t.Fatalf("profile: %d %v", s, body)
 	}
-	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, userClaims); s != http.StatusNoContent {
 		t.Fatalf("confirm: %d", s)
 	}
 	if s, body := call(t, h, "POST /items", create, nil, userClaims); s != http.StatusCreated {
@@ -90,7 +90,7 @@ func TestReplaceRecoveryKey(t *testing.T) {
 	h := unconfirmedHandler(t)
 	mail := &sentMail{}
 	h.Mail = mail
-	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verif), nil, userClaims); s != http.StatusNoContent {
 		t.Fatalf("confirm: %d", s)
 	}
 	const newSlot = "v1.DDDDDDDDDDDDDDDD.DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
@@ -152,5 +152,74 @@ func TestReplaceRecoveryKey(t *testing.T) {
 	// No vault: 404.
 	if s, _ := call(t, newHandler(), "PUT /profile/recovery-key", body, nil, claimsAt(0)); s != http.StatusNotFound {
 		t.Errorf("no profile: %d", s)
+	}
+}
+
+func confirmJSON(v string) string { return `{"verifier":"` + v + `"}` }
+
+func verifierHash(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:])
+}
+
+// TPASS-217 AC2, TPASS-230 AC2 (DEC-039): a confirmation names the words it checked. A late
+// confirmation from a key that a newer key replaced cannot open the vault routes; only the
+// current words' confirmation does.
+func TestStaleRecoveryConfirmationKeepsTheGate(t *testing.T) {
+	h := unconfirmedHandler(t)
+	claims := map[string]string{"sub": userA, "email": "demo@example.test", "auth_time": strconv.FormatInt(fixedNow.Unix(), 10)}
+	const (
+		verifierA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		verifierB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+		slotA     = "v1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		slotB     = "v1.BBBBBBBBBBBBBBBB.BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	)
+	for _, k := range []struct{ slot, verifier string }{{slotA, verifierA}, {slotB, verifierB}} {
+		if s, res := call(t, h, "PUT /profile/recovery-key", `{"recoverySlot":"`+k.slot+`","verifier":"`+k.verifier+`"}`, nil, claims); s != http.StatusOK {
+			t.Fatalf("replace: %d %v", s, res)
+		}
+	}
+	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusForbidden {
+		t.Fatalf("vault open before confirmation: %d", s)
+	}
+	// Flow A's confirmation arrives late; a confirmation that names no words (the portal from
+	// before TLP-040) cannot confirm a replaced key either; malformed bodies are refused.
+	for _, stale := range []string{confirmJSON(verifierA), ""} {
+		if s, res := call(t, h, "POST /profile/recovery-confirmed", stale, nil, userClaims); s != http.StatusConflict || res["error"] != "recovery_key_replaced" {
+			t.Errorf("stale confirmation %q: %d %v", stale, s, res)
+		}
+	}
+	for _, bad := range []string{`{}`, `{"verifier":"short"}`, `{"verifier":"` + verifierB + `","extra":1}`} {
+		if s, _ := call(t, h, "POST /profile/recovery-confirmed", bad, nil, userClaims); s != http.StatusBadRequest {
+			t.Errorf("confirm %q: %d", bad, s)
+		}
+	}
+	if s, res := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusForbidden || res["error"] != "recovery_unconfirmed" {
+		t.Fatalf("a stale confirmation opened the vault: %d %v", s, res)
+	}
+	if p, _ := h.Store.GetProfile(context.Background(), userA); p.RecoveryConfirmedAt != "" || p.Slots.Recovery != slotB {
+		t.Fatalf("profile %+v", p)
+	}
+	// The current key's confirmation opens it.
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", confirmJSON(verifierB), nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("confirm B: %d", s)
+	}
+	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK {
+		t.Fatalf("vault after confirming B: %d", s)
+	}
+}
+
+// The deployed portal from before TLP-040 confirms its sign-up key with an empty body; that
+// still works while the account never had a new key, and only with the key it set up.
+func TestSignupConfirmationWithoutAVerifier(t *testing.T) {
+	h := unconfirmedHandler(t)
+	if s, _ := call(t, h, "POST /profile/recovery-confirmed", "", nil, userClaims); s != http.StatusNoContent {
+		t.Fatalf("confirm: %d", s)
+	}
+	if s, _ := call(t, h, "GET /items", "", nil, userClaims); s != http.StatusOK {
+		t.Fatalf("vault after confirming: %d", s)
+	}
+	if s, res := call(t, h, "POST /profile/recovery-confirmed", confirmJSON("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"), nil, userClaims); s != http.StatusConflict {
+		t.Errorf("other words: %d %v", s, res)
 	}
 }
