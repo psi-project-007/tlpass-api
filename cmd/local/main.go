@@ -171,6 +171,8 @@ func main() {
 	// a master password change (TLP-007); here every change is accepted, and a .test address
 	// may ask for the failure after the Cognito step (TPASS-147).
 	h.Passwords, h.FaultSwitch = localPasswords{}, true
+	// The lost MFA device paths, with the offline login's passwords and a short wait (TLP-008).
+	addMFAReset(h, *origin)
 
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
