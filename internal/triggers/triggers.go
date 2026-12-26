@@ -26,6 +26,9 @@ type Handler struct {
 	Users UserDeleter
 	// TestInbox keeps .test codes in the test inbox (dev and local only); elsewhere they are dropped.
 	TestInbox bool
+	// HumanCheck verifies the Turnstile token asked for after a sign-in lock (TLP-005).
+	// Nil refuses every sign-in that needs a check.
+	HumanCheck HumanCheck
 }
 
 // UserDeleter removes a Cognito user by user name (the sub).
@@ -42,7 +45,7 @@ func (h *Handler) verifier() *verify.Service {
 }
 
 // Handle answers every trigger with the event it received, changed only where the trigger needs it.
-// Login lockout (TLP-005) will count failures in the authentication triggers; for now they pass through.
+// The authentication triggers keep the sign-in lockout (TLP-005).
 // Nothing here logs the email address (TPASS-122).
 func (h *Handler) Handle(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var head struct {
@@ -65,6 +68,10 @@ func (h *Handler) Handle(ctx context.Context, raw json.RawMessage) (json.RawMess
 	switch head.TriggerSource {
 	case "PreSignUp_SignUp":
 		return h.preSignUp(ctx, raw)
+	case "PreAuthentication_Authentication":
+		return h.preAuthentication(ctx, raw)
+	case "PostAuthentication_Authentication":
+		return h.postAuthentication(ctx, raw)
 	case "PreSignUp_AdminCreateUser", "PreSignUp_ExternalProvider":
 		return nil, fmt.Errorf("sign-up source %s is not allowed", head.TriggerSource)
 	default:
