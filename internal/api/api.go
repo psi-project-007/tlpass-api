@@ -52,6 +52,9 @@ type Handler struct {
 	PortalURL string
 	// Users deletes the Cognito user of a deleted account (TLP-011).
 	Users AccountAdmin
+	// Recovery proves the TOTP code in 'forgot master password' (TLP-038); it also needs
+	// Passwords and MFA (for the address of the alert).
+	Recovery RecoveryAdmin
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -74,6 +77,12 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	// TLP-008 lost MFA device.
 	"POST /mfa/reset":    (*Handler).mfaReset,
 	"POST /reset/cancel": (*Handler).cancelResetByLink,
+
+	// TLP-038 forgot master password, with the recovery key.
+	"POST /recovery/start":    (*Handler).recoveryStart,
+	"POST /recovery/verify":   (*Handler).recoveryVerify,
+	"POST /recovery/mfa":      (*Handler).recoveryMFA,
+	"POST /recovery/complete": (*Handler).recoveryComplete,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response

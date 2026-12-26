@@ -312,7 +312,7 @@ func stoppedBeforeCognito(t *testing.T) (*Handler, *fakeCognito) {
 	t.Helper()
 	h, cognito := masterHandler(t)
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(context.Background(), userA, newSlot2, pendingAuth(newHash), now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+	if err := h.Store.SetPendingMaster(context.Background(), userA, newSlot2, pendingAuth(newHash), now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	later(h, 2*time.Minute)
@@ -382,7 +382,7 @@ func TestMasterPasswordOneChangeAtATime(t *testing.T) {
 	ctx := context.Background()
 	other := "v1.QQQQQQQQQQQQQQQQ.QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-10*time.Second).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-10*time.Second).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusConflict || res["error"] != "change_in_progress" {
@@ -394,7 +394,7 @@ func TestMasterPasswordOneChangeAtATime(t *testing.T) {
 	if err := h.Store.ClearPendingMaster(ctx, userA, other); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, other, "", now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if s, res := call(t, h, "PUT /profile/master-password", masterBody(""), nil, masterClaims(0)); s != http.StatusOK || res["slots"].(map[string]any)["master"] != newSlot2 {
@@ -415,7 +415,7 @@ func TestMasterPasswordFailureKeepsAnotherChangesSlot(t *testing.T) {
 	// The store refuses to clear or promote a slot that is not the one named.
 	ctx := context.Background()
 	now := h.Now().UTC()
-	if err := h.Store.SetPendingMaster(ctx, userA, newSlot2, "", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+	if err := h.Store.SetPendingMaster(ctx, userA, newSlot2, "", now.Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), basisOf(t, h)); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.Store.ClearPendingMaster(ctx, userA, oldSlot); err != nil || profileOf(t, h).Slots.MasterPending != newSlot2 {
@@ -475,6 +475,13 @@ func TestMasterPasswordSlotPromotedByALogin(t *testing.T) {
 	if len(cognito.set) != 1 {
 		t.Errorf("Cognito rolled back: %v", cognito.set)
 	}
+}
+
+// basisOf is the profile a change started now would be checked against.
+func basisOf(t *testing.T, h *Handler) store.MasterBasis {
+	t.Helper()
+	p := profileOf(t, h)
+	return store.MasterBasis{KDF: p.KDF, Master: p.Slots.Master}
 }
 
 // lostPromote applies the promote but answers with an error, as when its answer is lost.

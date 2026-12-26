@@ -102,9 +102,15 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 	// A change that started more than changeStale ago has stopped half-way: its pending slot
 	// may be replaced. A newer one is still running: one change at a time per account.
 	now := h.Now().UTC()
-	err = h.Store.SetPendingMaster(ctx, user, body.MasterSlot, pendingAuth(body.AuthHash), now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano))
+	// The change is checked against this profile: a recovery that completes before the slot is
+	// stored changes the KDF or the master slot, and the change stops (409 master_changed).
+	err = h.Store.SetPendingMaster(ctx, user, body.MasterSlot, pendingAuth(body.AuthHash), now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano),
+		store.MasterBasis{KDF: p.KDF, Master: p.Slots.Master})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "change_in_progress")
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return errorResponse(http.StatusConflict, "master_changed")
 	}
 	if err != nil {
 		return internal(err)
@@ -281,11 +287,14 @@ func (h *Handler) promoteMasterPassword(ctx context.Context, req request, user s
 		return errorResponse(http.StatusConflict, "nothing_pending")
 	}
 	now := h.Now().UTC()
-	err = h.Store.SetPendingMaster(ctx, user, slot, auth, now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano))
+	// The claim holds only while the master slot and KDF are still the ones read here (a
+	// recovery that completed meanwhile replaced them) and no recovery completion is running.
+	err = h.Store.SetPendingMaster(ctx, user, slot, auth, now.Format(time.RFC3339Nano), now.Add(-changeStale).Format(time.RFC3339Nano),
+		store.MasterBasis{KDF: p.KDF, Master: p.Slots.Master})
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "change_in_progress")
 	}
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
 		return errorResponse(http.StatusConflict, "nothing_pending")
 	}
 	if err != nil {

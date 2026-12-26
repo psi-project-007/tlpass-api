@@ -142,6 +142,10 @@ func (m *Memory) ReplaceRecovery(_ context.Context, userID, slot, verifierHash s
 	if !ok {
 		return ErrNotFound
 	}
+	if r, ok := m.recoveries().Load(userID); ok && r.(Recovery).CompletingHash != "" {
+		return ErrExists
+	}
+	m.recoveries().Delete(userID)
 	p.Slots.Recovery = slot
 	p.RecoveryVerifierHash = verifierHash
 	p.RecoveryConfirmedAt = ""
