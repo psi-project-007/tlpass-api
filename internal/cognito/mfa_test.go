@@ -11,7 +11,8 @@ import (
 
 type fakeMFA struct {
 	auth   *cip.AdminInitiateAuthInput
-	pref   *cip.AdminSetUserMFAPreferenceInput
+	del    *cip.AdminDeleteSoftwareTokenInput
+	delErr error
 	answer *cip.AdminInitiateAuthOutput
 	err    error
 }
@@ -21,9 +22,9 @@ func (f *fakeMFA) AdminInitiateAuth(_ context.Context, in *cip.AdminInitiateAuth
 	return f.answer, f.err
 }
 
-func (f *fakeMFA) AdminSetUserMFAPreference(_ context.Context, in *cip.AdminSetUserMFAPreferenceInput, _ ...func(*cip.Options)) (*cip.AdminSetUserMFAPreferenceOutput, error) {
-	f.pref = in
-	return &cip.AdminSetUserMFAPreferenceOutput{}, nil
+func (f *fakeMFA) AdminDeleteSoftwareToken(_ context.Context, in *cip.AdminDeleteSoftwareTokenInput, _ ...func(*cip.Options)) (*cip.AdminDeleteSoftwareTokenOutput, error) {
+	f.del = in
+	return &cip.AdminDeleteSoftwareTokenOutput{}, f.delErr
 }
 
 func (f *fakeMFA) AdminGetUser(context.Context, *cip.AdminGetUserInput, ...func(*cip.Options)) (*cip.AdminGetUserOutput, error) {
@@ -33,7 +34,9 @@ func (f *fakeMFA) AdminGetUser(context.Context, *cip.AdminGetUserInput, ...func(
 }
 
 // TPASS-148: only a TOTP challenge proves the password; wrong passwords, unknown users and a
-// refused sign-in are a plain false. The TOTP device is turned off for the user.
+// refused sign-in are a plain false. The user's TOTP device is deleted, not just turned off:
+// an MFA-required pool keeps asking for a registered device's codes. A device already gone
+// (a retried completion) is done; other errors are returned.
 func TestMFA(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeMFA{answer: &cip.AdminInitiateAuthOutput{ChallengeName: types.ChallengeNameTypeSoftwareTokenMfa}}
@@ -58,8 +61,16 @@ func TestMFA(t *testing.T) {
 	if err := m.DisableMFA(ctx, "u1"); err != nil {
 		t.Fatal(err)
 	}
-	if s := f.pref.SoftwareTokenMfaSettings; s == nil || s.Enabled || s.PreferredMfa || aws.ToString(f.pref.Username) != "u1" {
-		t.Fatalf("preference %+v", f.pref)
+	if f.del == nil || aws.ToString(f.del.Username) != "u1" || aws.ToString(f.del.UserPoolId) != "eu-central-1_FAKE" {
+		t.Fatalf("delete input %+v", f.del)
+	}
+	f.delErr = &types.SoftwareTokenMFANotFoundException{}
+	if err := m.DisableMFA(ctx, "u1"); err != nil {
+		t.Fatalf("device already gone: %v", err)
+	}
+	f.delErr = &types.InternalErrorException{}
+	if err := m.DisableMFA(ctx, "u1"); err == nil {
+		t.Fatal("a Cognito failure must be returned")
 	}
 	if email, err := m.Email(ctx, "u1"); email != "a@example.test" || err != nil {
 		t.Fatalf("email %q %v", email, err)
