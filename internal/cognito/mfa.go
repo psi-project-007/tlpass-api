@@ -12,7 +12,7 @@ import (
 // MFAAPI is the part of the Cognito client MFA uses.
 type MFAAPI interface {
 	AdminInitiateAuth(context.Context, *cip.AdminInitiateAuthInput, ...func(*cip.Options)) (*cip.AdminInitiateAuthOutput, error)
-	AdminSetUserMFAPreference(context.Context, *cip.AdminSetUserMFAPreferenceInput, ...func(*cip.Options)) (*cip.AdminSetUserMFAPreferenceOutput, error)
+	AdminDeleteSoftwareToken(context.Context, *cip.AdminDeleteSoftwareTokenInput, ...func(*cip.Options)) (*cip.AdminDeleteSoftwareTokenOutput, error)
 	AdminGetUser(context.Context, *cip.AdminGetUserInput, ...func(*cip.Options)) (*cip.AdminGetUserOutput, error)
 }
 
@@ -48,14 +48,20 @@ func (m *MFA) CheckPassword(ctx context.Context, userID, authHash string) (bool,
 	return out.ChallengeName == types.ChallengeNameTypeSoftwareTokenMfa, nil
 }
 
-// DisableMFA turns off the user's TOTP device, so the next sign-in asks to set up a new one
-// (the pool requires MFA) and codes from the old device stop working.
+// DisableMFA deletes the user's TOTP device, so codes from the old device stop working and
+// the next sign-in asks to set up a new one (the pool requires MFA). Turning the device's
+// preference off is not enough: an MFA-required pool still asks for, and accepts, the codes
+// of a registered device (seen on dev, TPASS-148). A device already gone counts as done, so a
+// retried completion succeeds.
 func (m *MFA) DisableMFA(ctx context.Context, userID string) error {
-	_, err := m.Client.AdminSetUserMFAPreference(ctx, &cip.AdminSetUserMFAPreferenceInput{
-		UserPoolId:               aws.String(m.PoolID),
-		Username:                 aws.String(userID),
-		SoftwareTokenMfaSettings: &types.SoftwareTokenMfaSettingsType{Enabled: false, PreferredMfa: false},
+	_, err := m.Client.AdminDeleteSoftwareToken(ctx, &cip.AdminDeleteSoftwareTokenInput{
+		UserPoolId: aws.String(m.PoolID),
+		Username:   aws.String(userID),
 	})
+	var gone *types.SoftwareTokenMFANotFoundException
+	if errors.As(err, &gone) {
+		return nil
+	}
 	return err
 }
 
