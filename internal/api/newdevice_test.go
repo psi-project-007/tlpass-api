@@ -37,7 +37,7 @@ func deviceHandler(t *testing.T, vault bool) *Handler {
 	return h
 }
 
-func signIn(t *testing.T, h *Handler, jti, body string) {
+func startSessionAs(t *testing.T, h *Handler, jti, body string) {
 	t.Helper()
 	claims := map[string]string{"sub": userA, "email": devEmail, "origin_jti": jti}
 	headers := map[string]string{"user-agent": chromeMac, "CF-IPCity": "Cairo", "CF-IPCountry": "EG"}
@@ -64,7 +64,7 @@ func deviceNotes(t *testing.T, h *Handler) []string {
 // approximate location, time and the Sessions link; the same device again sends nothing.
 func TestNewDeviceAlert(t *testing.T) {
 	h := deviceHandler(t, true)
-	signIn(t, h, "jti-1", `{"deviceId":"`+deviceOne+`"}`)
+	startSessionAs(t, h, "jti-1", `{"deviceId":"`+deviceOne+`"}`)
 	n := deviceNotes(t, h)
 	if len(n) != 1 {
 		t.Fatalf("notes %v", n)
@@ -75,11 +75,11 @@ func TestNewDeviceAlert(t *testing.T) {
 			t.Errorf("alert lacks %q:\n%s", want, n[0])
 		}
 	}
-	signIn(t, h, "jti-2", `{"deviceId":"`+strings.ToUpper(deviceOne)+`"}`)
+	startSessionAs(t, h, "jti-2", `{"deviceId":"`+strings.ToUpper(deviceOne)+`"}`)
 	if len(deviceNotes(t, h)) != 1 {
 		t.Error("a known device sent another alert")
 	}
-	signIn(t, h, "jti-3", `{"deviceId":"`+deviceTwo+`"}`)
+	startSessionAs(t, h, "jti-3", `{"deviceId":"`+deviceTwo+`"}`)
 	if len(deviceNotes(t, h)) != 2 {
 		t.Error("a second new device sent no alert")
 	}
@@ -88,7 +88,7 @@ func TestNewDeviceAlert(t *testing.T) {
 // TPASS-157 AC2: the sign-in at sign-up (no vault yet) records the first device silently.
 func TestFirstDeviceAtSignUpIsSilent(t *testing.T) {
 	h := deviceHandler(t, false)
-	signIn(t, h, "jti-1", `{"deviceId":"`+deviceOne+`"}`)
+	startSessionAs(t, h, "jti-1", `{"deviceId":"`+deviceOne+`"}`)
 	if n := deviceNotes(t, h); len(n) != 0 {
 		t.Fatalf("alert at sign-up: %v", n)
 	}
@@ -97,7 +97,7 @@ func TestFirstDeviceAtSignUpIsSilent(t *testing.T) {
 	if err := h.Store.CreateProfile(context.Background(), userA, store.EmailHash(devEmail), p); err != nil {
 		t.Fatal(err)
 	}
-	signIn(t, h, "jti-2", `{"deviceId":"`+deviceOne+`"}`)
+	startSessionAs(t, h, "jti-2", `{"deviceId":"`+deviceOne+`"}`)
 	if n := deviceNotes(t, h); len(n) != 0 {
 		t.Fatalf("alert for the sign-up device: %v", n)
 	}
@@ -106,8 +106,8 @@ func TestFirstDeviceAtSignUpIsSilent(t *testing.T) {
 // No device id, or one that is not a UUID, records nothing and sends nothing; the login works.
 func TestNoDeviceIDNoAlert(t *testing.T) {
 	h := deviceHandler(t, true)
-	signIn(t, h, "jti-1", "")
-	signIn(t, h, "jti-2", `{"deviceId":"not-a-uuid"}`)
+	startSessionAs(t, h, "jti-1", "")
+	startSessionAs(t, h, "jti-2", `{"deviceId":"not-a-uuid"}`)
 	if n := deviceNotes(t, h); len(n) != 0 {
 		t.Fatalf("notes %v", n)
 	}
