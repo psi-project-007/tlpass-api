@@ -268,6 +268,10 @@ func (h *Handler) createItem(ctx context.Context, req request, user string) resp
 	if errors.Is(err, store.ErrExists) {
 		return errorResponse(http.StatusConflict, "item_exists")
 	}
+	if errors.Is(err, store.ErrClosed) {
+		// The account is being deleted or emptied (TLP-011, TLP-042).
+		return errorResponse(http.StatusGone, "account_closed")
+	}
 	if err != nil {
 		return internal(err)
 	}
@@ -317,6 +321,9 @@ func (h *Handler) createItems(ctx context.Context, req request, user string) res
 	}
 	if existing == nil {
 		existing = []string{}
+	}
+	if errors.Is(err, store.ErrClosed) {
+		return errorResponse(http.StatusGone, "account_closed")
 	}
 	if err != nil {
 		slog.Error("batch create failed", "saved", len(saved), "err", err)

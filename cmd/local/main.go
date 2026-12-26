@@ -214,7 +214,7 @@ func main() {
 				JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{
 					Claims: map[string]string{
 						"sub": localUser(email), "email": email, "origin_jti": jti,
-						"auth_time": strconv.FormatInt(time.Now().Unix(), 10),
+						"auth_time": authTime(r),
 					},
 				},
 			}
@@ -275,3 +275,14 @@ func (testKeyCheck) Verify(_ context.Context, token string) (bool, error) {
 type localPasswords struct{}
 
 func (localPasswords) SetPassword(context.Context, string, string) error { return nil }
+
+// authTime is the auth_time claim: now, since there is no real sign-in here (TLP-040), unless
+// a test sends X-Local-Auth-Time (Unix seconds) to stand in for an older sign-in (TPASS-160).
+func authTime(r *http.Request) string {
+	if t := r.Header.Get("X-Local-Auth-Time"); t != "" {
+		if _, err := strconv.ParseInt(t, 10, 64); err == nil {
+			return t
+		}
+	}
+	return strconv.FormatInt(time.Now().Unix(), 10)
+}

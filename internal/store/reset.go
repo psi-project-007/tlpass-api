@@ -52,7 +52,8 @@ func (r ResetState) RecoveryBlocked(now time.Time) bool {
 // ResetStore keeps pending resets and the recovery key attempt counter on the profile.
 type ResetStore interface {
 	// StartPendingReset stores the pending reset on a set-up profile. ErrExists when one is
-	// already pending, ErrNotFound when the vault is not set up.
+	// already pending, ErrNotFound when the vault is not set up, ErrClosed when the account is
+	// being deleted (see fence.go).
 	StartPendingReset(ctx context.Context, userID string, r PendingReset) error
 	// ClearPendingReset removes the pending reset only if it is still the one with this
 	// schedule name, so a cancel and the timer cannot both win; ErrNotFound otherwise.
@@ -73,6 +74,9 @@ type ResetStore interface {
 func (m *Memory) StartPendingReset(_ context.Context, userID string, r PendingReset) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.signInsFenced(userID, time.Now()) {
+		return ErrClosed
+	}
 	p, ok := m.profiles[userID]
 	if !ok || p.Slots.Master == "" {
 		return ErrNotFound
@@ -144,20 +148,30 @@ func (d *Dynamo) StartPendingReset(ctx context.Context, userID string, r Pending
 	if err != nil {
 		return err
 	}
-	_, err = d.DB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                           &d.Table,
-		Key:                                 key(userPK(userID), profileSK),
-		UpdateExpression:                    aws.String("SET pendingReset = :r"),
-		ConditionExpression:                 aws.String("attribute_exists(slots.master) AND attribute_not_exists(pendingReset)"),
-		ExpressionAttributeValues:           map[string]types.AttributeValue{":r": av},
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
-	})
-	var failed *types.ConditionalCheckFailedException
-	if errors.As(err, &failed) {
-		if _, pending := failed.Item["pendingReset"]; pending {
-			return ErrExists
+	// The fence check keeps a reset (and its timer) from starting once an account deletion has
+	// read the profile (see fence.go).
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		d.signInFenceCheck(userID, time.Now()),
+		{Update: &types.Update{
+			TableName:                           &d.Table,
+			Key:                                 key(userPK(userID), profileSK),
+			UpdateExpression:                    aws.String("SET pendingReset = :r"),
+			ConditionExpression:                 aws.String("attribute_exists(slots.master) AND attribute_not_exists(pendingReset)"),
+			ExpressionAttributeValues:           map[string]types.AttributeValue{":r": av},
+			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		}},
+	}})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			return ErrClosed
 		}
-		return ErrNotFound
+		if aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
+			if _, pending := tce.CancellationReasons[1].Item["pendingReset"]; pending {
+				return ErrExists
+			}
+			return ErrNotFound
+		}
 	}
 	return err
 }

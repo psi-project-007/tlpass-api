@@ -76,6 +76,9 @@ func (m *Memory) CreateSignup(_ context.Context, userID, emailHash, createdAt st
 	}
 	m.signups[userID] = emailHash
 	m.verify[userID] = memVerify{v: v, createdAt: createdAt, emailHash: emailHash}
+	if all, ok := memFences.Load(m); ok {
+		all.(*sync.Map).Delete(userID) // a new account under this id (see fence.go)
+	}
 	return nil
 }
 
@@ -178,9 +181,12 @@ func (m *Memory) AddWrongUnlock(_ context.Context, userID, attempt string, since
 	return p.Lockout.WrongUnlock, nil
 }
 
-func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, _ time.Time) error {
+func (m *Memory) ResetWrongUnlock(_ context.Context, userID, reset string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.signInsFenced(userID, at) {
+		return ErrClosed
+	}
 	if m.resets[userID+"/"+reset] {
 		return nil
 	}
@@ -306,6 +312,9 @@ func (m *Memory) GetItem(_ context.Context, userID, itemID string) (Item, error)
 func (m *Memory) CreateItem(_ context.Context, userID string, it Item) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fenced(userID, time.Now()) {
+		return ErrClosed
+	}
 	if m.items[userID] == nil {
 		m.items[userID] = map[string]Item{}
 	}
@@ -348,7 +357,7 @@ func (m *Memory) DeleteItem(_ context.Context, userID, itemID, at string) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.items[userID][itemID]
-	if !ok || cur.DeletedAt == "" {
+	if !ok || cur.DeletedAt == "" || m.fenced(userID, time.Now()) {
 		return ErrNotFound
 	}
 	delete(m.items[userID], itemID)
@@ -365,6 +374,9 @@ func (m *Memory) CreateSession(_ context.Context, userID string, s Session) erro
 	k := userID + "/" + s.ID
 	if _, ok := m.sessions[k]; ok {
 		return ErrExists
+	}
+	if m.signInsFenced(userID, time.Now()) {
+		return ErrClosed
 	}
 	m.sessions[k] = s
 	return nil

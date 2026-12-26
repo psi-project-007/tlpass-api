@@ -69,7 +69,8 @@ var ErrPending = store.ErrExists
 
 // Start stores a pending reset of this type and sets its timer. It returns the record and the
 // cancel token for the email link; only the token's SHA-256 is stored. A reset already
-// pending gives ErrPending. When the timer cannot be set, the record is removed again.
+// pending gives ErrPending, an account being deleted store.ErrClosed. When the timer cannot be
+// set, the record is removed again.
 func (p *Pending) Start(ctx context.Context, userID, typ string) (store.PendingReset, string, error) {
 	r, token, err := p.Prepare(userID, typ)
 	if err != nil {
@@ -118,6 +119,23 @@ func (p *Pending) Begin(ctx context.Context, userID string, r store.PendingReset
 	if err := p.Timers.Create(ctx, r.ScheduleName, at, input); err != nil {
 		if clearErr := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); clearErr != nil {
 			slog.ErrorContext(ctx, "pending reset without a timer", "error", clearErr)
+		}
+		return err
+	}
+	// An account deletion that read the profile before this reset was stored cancels a timer
+	// that may not exist yet. Its fence went up before that read, so a check after the timer is
+	// set catches it, and the timer goes again (TLP-011).
+	if closing, err := p.Store.AccountClosing(ctx, userID); err != nil || closing {
+		if delErr := p.Timers.Delete(ctx, r.ScheduleName); delErr != nil {
+			slog.ErrorContext(ctx, "reset timer left for a closed account", "error", delErr)
+		}
+		// The pending record goes too, as when the timer could not be set: the deletion may
+		// already have listed it, and a later retry must not answer reset_pending.
+		if clearErr := p.Store.ClearPendingReset(ctx, userID, r.ScheduleName); clearErr != nil {
+			slog.ErrorContext(ctx, "pending reset left for a closed account", "error", clearErr)
+		}
+		if err == nil {
+			err = store.ErrClosed
 		}
 		return err
 	}

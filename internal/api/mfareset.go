@@ -145,6 +145,9 @@ func (h *Handler) startMFAReset(ctx context.Context, user, email string, pending
 		}
 		return errorResponse(http.StatusConflict, "reset_pending")
 	}
+	if errors.Is(err, store.ErrClosed) {
+		return errorResponse(http.StatusGone, "account_closed")
+	}
 	if err != nil {
 		return internal(err)
 	}

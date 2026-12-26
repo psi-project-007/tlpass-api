@@ -54,6 +54,16 @@ func (m *localMFA) SetPassword(ctx context.Context, user, authHash string) error
 	return m.inner.SetPassword(ctx, user, authHash)
 }
 
+// DeleteUser forgets a deleted account (TLP-011); the portal drops its own copy.
+func (m *localMFA) DeleteUser(_ context.Context, user string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.hashes, user)
+	delete(m.emails, user)
+	delete(m.disabled, user)
+	return nil
+}
+
 // localTimers runs reset timers in this process.
 type localTimers struct {
 	mu     sync.Mutex
@@ -94,7 +104,7 @@ func addMFAReset(h *api.Handler, origin string) {
 		wait = d
 	}
 	mfa := &localMFA{hashes: map[string]string{}, emails: map[string]string{}, disabled: map[string]bool{}}
-	h.MFA, h.Passwords, h.PortalURL = mfa, mfa, origin
+	h.MFA, h.Passwords, h.PortalURL, h.Users = mfa, mfa, origin, mfa
 	h.Resets = &reset.Pending{Store: h.Store, Now: h.Now, Wait: wait,
 		Timers: &localTimers{h: h, timers: map[string]*time.Timer{}}}
 

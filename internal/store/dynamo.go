@@ -23,6 +23,7 @@ type DynamoAPI interface {
 	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+	BatchWriteItem(context.Context, *dynamodb.BatchWriteItemInput, ...func(*dynamodb.Options)) (*dynamodb.BatchWriteItemOutput, error)
 }
 
 // Dynamo is the Store backed by the single TLPass table.
@@ -137,6 +138,8 @@ func (d *Dynamo) CreateSignup(ctx context.Context, userID, emailHash, createdAt 
 				TableName: &d.Table,
 				Item:      withKey(map[string]types.AttributeValue{"userId": str(userID)}, emailPK(emailHash), preloginSK),
 			}},
+			// A new account under this id is not held by the fence of a deleted one (see fence.go).
+			{Delete: &types.Delete{TableName: &d.Table, Key: fenceKey(userID)}},
 		},
 	})
 	if isConditionFailed(err) {
@@ -372,7 +375,9 @@ const unlockResetPrefix = "UNLOCKRESET#"
 // to the reset in one transaction; a record that is already there means this reset was
 // applied before, and nothing changes. Other lockout counters stay. A profile without a
 // lockout map (made before TLP-018, or with no wrong unlock yet) gets one, holding the reset,
-// in the same transaction as the record, so a later failure that names it is counted.
+// in the same transaction as the record, so a later failure that names it is counted. While
+// the account is being deleted the deletion's fence stops both writes (ErrClosed), so no
+// marker appears after the deletion listed the account's records (TLP-011).
 func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at time.Time) error {
 	ttl, err := attributevalue.Marshal(at.Add(UnlockResetTTL).Unix())
 	if err != nil {
@@ -385,16 +390,14 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 	}
 	// The map may appear between the tries (a wrong unlock creates it), hence the third.
 	for _, create := range []bool{false, true, false} {
-		err = d.resetWrongUnlock(ctx, marker, userID, reset, create)
+		err = d.resetWrongUnlock(ctx, marker, userID, reset, at, create)
 		if !errors.Is(err, errNoLockout) {
 			return err
 		}
 	}
 	// No profile: remember the reset only.
-	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: marker.TableName, Item: marker.Item, ConditionExpression: marker.ConditionExpression,
-	})
-	if isConditionFailed(err) {
+	err = d.fencedWrite(ctx, d.signInFenceCheck(userID, at), marker)
+	if errors.Is(err, ErrExists) {
 		return nil
 	}
 	return err
@@ -404,7 +407,7 @@ func (d *Dynamo) ResetWrongUnlock(ctx context.Context, userID, reset string, at 
 // no profile or a map already there (create true).
 var errNoLockout = errors.New("no lockout map")
 
-func (d *Dynamo) resetWrongUnlock(ctx context.Context, marker *types.Put, userID, reset string, create bool) error {
+func (d *Dynamo) resetWrongUnlock(ctx context.Context, marker *types.Put, userID, reset string, at time.Time, create bool) error {
 	update := &types.Update{
 		TableName:           &d.Table,
 		Key:                 key(userPK(userID), profileSK),
@@ -425,17 +428,22 @@ func (d *Dynamo) resetWrongUnlock(ctx context.Context, marker *types.Put, userID
 		}
 	}
 	_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{{Put: marker}, {Update: update}},
+		TransactItems: []types.TransactWriteItem{d.signInFenceCheck(userID, at), {Put: marker}, {Update: update}},
 	})
 	var tce *types.TransactionCanceledException
 	if !errors.As(err, &tce) {
 		return err
 	}
 	reasons := tce.CancellationReasons
-	if len(reasons) == 2 && aws.ToString(reasons[0].Code) == "ConditionalCheckFailed" {
-		return nil // applied before
+	failed := func(i int) bool {
+		return len(reasons) == 3 && aws.ToString(reasons[i].Code) == "ConditionalCheckFailed"
 	}
-	if len(reasons) == 2 && aws.ToString(reasons[1].Code) == "ConditionalCheckFailed" {
+	switch {
+	case failed(0):
+		return ErrClosed
+	case failed(1):
+		return nil // applied before
+	case failed(2):
 		return errNoLockout
 	}
 	return err
@@ -710,11 +718,19 @@ func (d *Dynamo) CreateItem(ctx context.Context, userID string, it Item) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
-	})
-	if isConditionFailed(err) {
-		return ErrExists
+	// The put and the fence check commit together (see fence.go).
+	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		d.fenceCheck(userID, time.Now()),
+		{Put: &types.Put{TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
+	}})
+	var tce *types.TransactionCanceledException
+	if errors.As(err, &tce) && len(tce.CancellationReasons) == 2 {
+		if aws.ToString(tce.CancellationReasons[0].Code) == "ConditionalCheckFailed" {
+			return ErrClosed
+		}
+		if aws.ToString(tce.CancellationReasons[1].Code) == "ConditionalCheckFailed" {
+			return ErrExists
+		}
 	}
 	return err
 }
@@ -740,7 +756,7 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 		if attempt > 0 {
 			time.Sleep(batchBackoff(attempt))
 		}
-		writes := make([]types.TransactWriteItem, len(pending))
+		writes := make([]types.TransactWriteItem, len(pending), len(pending)+1)
 		for i, it := range pending {
 			av, err := itemRecord(userID, it)
 			if err != nil {
@@ -750,6 +766,8 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 				TableName: &d.Table, Item: av, ConditionExpression: aws.String("attribute_not_exists(PK)"),
 			}}
 		}
+		// The fence check goes last, so item i keeps cancellation reason i (see fence.go).
+		writes = append(writes, d.fenceCheck(userID, time.Now()))
 		_, err := d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
 		if err == nil {
 			return pending, existing, nil
@@ -761,6 +779,9 @@ func (d *Dynamo) CreateItems(ctx context.Context, userID string, items []Item) (
 				continue
 			}
 			return nil, existing, err
+		}
+		if n := len(pending); n < len(tce.CancellationReasons) && aws.ToString(tce.CancellationReasons[n].Code) == "ConditionalCheckFailed" {
+			return nil, existing, ErrClosed
 		}
 		// Drop the ids that are already stored; anything else (a conflict or throttling) is retried.
 		var next []Item
@@ -809,8 +830,11 @@ func (d *Dynamo) DeleteItem(ctx context.Context, userID, itemID, at string) erro
 	if err != nil {
 		return err
 	}
+	// The fence check keeps a permanent-delete record from landing after an account deletion
+	// listed the keys (see fence.go); the entry is being deleted anyway, so that reads as not found.
 	_, err = d.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		TransactItems: []types.TransactWriteItem{
+			d.fenceCheck(userID, time.Now()),
 			{Delete: &types.Delete{
 				TableName:           &d.Table,
 				Key:                 key(userPK(userID), itemPrefix+itemID),
@@ -836,15 +860,12 @@ func (d *Dynamo) CreateSession(ctx context.Context, userID string, s Session) er
 	if err != nil {
 		return err
 	}
-	_, err = d.DB.PutItem(ctx, &dynamodb.PutItemInput{
+	// No new sign-in is recorded while the account is being deleted (see fence.go).
+	return d.fencedWrite(ctx, d.signInFenceCheck(userID, time.Now()), &types.Put{
 		TableName:           &d.Table,
 		Item:                withKey(av, userPK(userID), sessionPrefix+s.ID),
 		ConditionExpression: aws.String("attribute_not_exists(PK)"),
 	})
-	if isConditionFailed(err) {
-		return ErrExists
-	}
-	return err
 }
 
 func (d *Dynamo) GetSession(ctx context.Context, userID, sessionID string) (Session, error) {
