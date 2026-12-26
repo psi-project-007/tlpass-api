@@ -35,6 +35,11 @@ type Handler struct {
 	// TestInbox turns on GET /test-inbox, which returns the last code sent to a reserved
 	// .test address. Only dev and local runs set it, never production.
 	TestInbox bool
+	// The sign-in proxy (POST /cognito, DEC-037): the app client's id and secret, and the
+	// Cognito user pool endpoint it forwards to. Unset, the route answers 404.
+	ClientID, ClientSecret, CognitoEndpoint string
+	// HTTP sends the proxied calls; nil uses a client with a 10-second timeout.
+	HTTP *http.Client
 	// Passwords sets the Cognito password for a master password change (TLP-007).
 	Passwords Passwords
 	// FaultSwitch lets a change to a .test address ask for a failure after the Cognito step.
@@ -67,6 +72,7 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	"POST /verify-email":        (*Handler).verifyEmail,
 	"POST /verify-email/resend": (*Handler).resendCode,
 	"GET /test-inbox":           (*Handler).testInbox,
+	"POST /cognito":             (*Handler).cognito,
 
 	// TLP-008 lost MFA device.
 	"POST /mfa/reset":    (*Handler).mfaReset,
