@@ -77,6 +77,31 @@ func TestResetStoreContract(t *testing.T) {
 			if got, _ := s.GetProfile(ctx, "rs1"); got.PendingReset != nil {
 				t.Fatalf("cleared %+v", got.PendingReset)
 			}
+			// The owner's cancel removes a waiting reset, but not one whose timer is firing.
+			if err := s.StartPendingReset(ctx, "rs1", r); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FirePendingReset(ctx, "rs1", r.ScheduleName); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CancelPendingReset(ctx, "rs1", r.ScheduleName); !errors.Is(err, ErrFiring) {
+				t.Fatalf("cancel while firing: %v", err)
+			}
+			if err := s.CancelPendingReset(ctx, "rs1", "other"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("cancel another schedule: %v", err)
+			}
+			if err := s.ClearPendingReset(ctx, "rs1", r.ScheduleName); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.StartPendingReset(ctx, "rs1", r); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CancelPendingReset(ctx, "rs1", r.ScheduleName); err != nil {
+				t.Fatalf("cancel: %v", err)
+			}
+			if got, _ := s.GetProfile(ctx, "rs1"); got.PendingReset != nil {
+				t.Fatalf("cancelled %+v", got.PendingReset)
+			}
 
 			for i := 1; i < MaxRecoveryAttempts; i++ {
 				if blocked, err := s.AddRecoveryFailure(ctx, "rs1", now); err != nil || blocked {

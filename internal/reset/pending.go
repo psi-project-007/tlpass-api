@@ -24,6 +24,13 @@ import (
 // TypeMFA removes the TOTP device (TLP-008).
 const TypeMFA = "mfa"
 
+// TypeRecovery is a recovery without the authenticator (TLP-039): when its wait is over the
+// TOTP device is removed and the recovery becomes ready for ReadyFor.
+const TypeRecovery = "recovery"
+
+// ReadyFor is how long a ready recovery can be finished (TLP-039: 7 days).
+const ReadyFor = 7 * 24 * time.Hour
+
 // DefaultWait is the wait in production; dev sets RESET_WAIT (for example 2m) for the e2e tests.
 const DefaultWait = 72 * time.Hour
 
@@ -197,8 +204,12 @@ func hashToken(token string) string {
 // (TPASS-150 AC3). The timers go
 // first: if deleting it fails, the error is returned and the reset stays pending, so the same
 // cancel can be sent again. ErrNotFound when that reset is no longer pending (completed or
-// cancelled); a timer already gone is not an error.
+// cancelled); a timer already gone is not an error. store.ErrFiring when the timer has fired
+// and its steps are running: too late to cancel.
 func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingReset) error {
+	if r.Firing {
+		return store.ErrFiring
+	}
 	for _, name := range []string{r.ScheduleName, r.RetryTimer} {
 		if name == "" {
 			continue
@@ -207,20 +218,30 @@ func (p *Pending) Cancel(ctx context.Context, userID string, r store.PendingRese
 			return fmt.Errorf("reset timer not deleted: %w", err)
 		}
 	}
-	return p.Store.ClearPendingReset(ctx, userID, r.ScheduleName)
+	return p.Store.CancelPendingReset(ctx, userID, r.ScheduleName)
 }
 
 // Claim takes a fired reset for completion: true only if the profile still holds the pending
-// reset with this schedule name, which is removed in the same step, so a cancel that came
-// first wins and a timer that fires twice completes once. A reset still Unannounced is removed
-// and not claimed.
+// reset with this schedule name, which is removed in the same step (a recovery reset is marked
+// firing instead), so a cancel that came first wins and a timer that fires twice completes once.
+// A reset still Unannounced is removed and not claimed.
 func (p *Pending) Claim(ctx context.Context, f Fired) (store.PendingReset, bool, error) {
 	prof, err := p.profile(ctx, f.UserID)
-	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type {
+	if err != nil || prof.PendingReset == nil || prof.PendingReset.ScheduleName != f.ScheduleName || prof.PendingReset.Type != f.Type ||
+		prof.PendingReset.Ready {
+		// A ready reset already completed its wait: a redelivered timer event does nothing.
 		return store.PendingReset{}, false, err
 	}
 	r := *prof.PendingReset
-	err = p.Store.ClearPendingReset(ctx, f.UserID, f.ScheduleName)
+	if f.Type == TypeRecovery {
+		// A recovery reset stays on the profile, marked firing, until its ready step stores it as
+		// ready; a completion or a cancel meanwhile removes it, and the ready step then stops
+		// (TLP-039). A redelivered event on a firing reset runs the idempotent steps again.
+		err = p.Store.FirePendingReset(ctx, f.UserID, f.ScheduleName)
+		r.Firing = true
+	} else {
+		err = p.Store.ClearPendingReset(ctx, f.UserID, f.ScheduleName)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return store.PendingReset{}, false, nil
 	}
