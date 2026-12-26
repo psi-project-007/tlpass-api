@@ -300,12 +300,6 @@ func TestMasterPasswordPendingSlotAfterAFailedRollback(t *testing.T) {
 
 func promoteJSON(hash string) string { return `{"authHash":"` + hash + `"}` }
 
-// later moves the handler's clock on; the sign-in in masterClaims stays where it was.
-func later(h *Handler, d time.Duration) {
-	at := h.Now().Add(d)
-	h.Now = func() time.Time { return at }
-}
-
 // stoppedBeforeCognito is a change that stopped after its pending slot was stored and before
 // Cognito took the new Auth Hash: Cognito still holds the old one.
 func stoppedBeforeCognito(t *testing.T) (*Handler, *fakeCognito) {

@@ -33,15 +33,27 @@ func fenceKey(userID string) map[string]types.AttributeValue {
 
 // putFence stores the fence. signIns also stops new sessions and device records: an account
 // being deleted takes no new sign-in, but an emptied one (start-over) is signed in again at once.
+// A fence without signIns never replaces a live one with it, so a start-over cannot shorten an
+// account deletion's fence.
 func (d *Dynamo) putFence(ctx context.Context, userID string, until time.Time, signIns bool) error {
 	item := map[string]types.AttributeValue{
 		"until": &types.AttributeValueMemberS{Value: until.UTC().Format(time.RFC3339)},
 		"ttl":   &types.AttributeValueMemberN{Value: strconv.FormatInt(until.Add(time.Hour).Unix(), 10)},
 	}
+	in := &dynamodb.PutItemInput{TableName: &d.Table, Item: withKey(item, fencePrefix+userID, fenceSK)}
 	if signIns {
 		item["signIns"] = &types.AttributeValueMemberBOOL{Value: true}
+	} else {
+		in.ConditionExpression = aws.String("attribute_not_exists(#s) OR #u < :now")
+		in.ExpressionAttributeNames = map[string]string{"#u": "until", "#s": "signIns"}
+		in.ExpressionAttributeValues = map[string]types.AttributeValue{
+			":now": &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
+		}
 	}
-	_, err := d.DB.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.Table, Item: withKey(item, fencePrefix+userID, fenceSK)})
+	_, err := d.DB.PutItem(ctx, in)
+	if isConditionFailed(err) {
+		return nil // a deletion's fence is up, and stops more than this one would
+	}
 	return err
 }
 
@@ -96,6 +108,9 @@ type memFence struct {
 }
 
 func (m *Memory) putFence(userID string, until time.Time, signIns bool) {
+	if !signIns && m.signInsFenced(userID, time.Now()) {
+		return // a deletion's fence is up (see Dynamo.putFence)
+	}
 	all, _ := memFences.LoadOrStore(m, &sync.Map{})
 	all.(*sync.Map).Store(userID, memFence{until, signIns})
 }

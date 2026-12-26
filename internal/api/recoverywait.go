@@ -41,6 +41,10 @@ func (h *Handler) recoveryRequestWait(ctx context.Context, req request) response
 	if completionClaimed(r, h.Now()) {
 		return errorResponse(http.StatusConflict, "recovery_in_progress")
 	}
+	if r.StartOver {
+		// A start-over token only sets the new master password (TLP-042).
+		return errorResponse(http.StatusForbidden, "invalid_token")
+	}
 	// A ready recovery that ran out of time no longer counts as a pending reset.
 	if p, err := h.Store.GetProfile(ctx, user); err == nil && p.PendingReset != nil && p.PendingReset.Ready &&
 		!p.PendingReset.ReadyRecovery(h.Now()) {

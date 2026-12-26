@@ -112,6 +112,10 @@ func (h *Handler) changeMasterPassword(ctx context.Context, req request, user st
 	if errors.Is(err, store.ErrConflict) {
 		return errorResponse(http.StatusConflict, "master_changed")
 	}
+	if errors.Is(err, store.ErrClosed) {
+		// The account is being emptied (TLP-042) or deleted (TLP-011).
+		return errorResponse(http.StatusGone, "account_closed")
+	}
 	if err != nil {
 		return internal(err)
 	}
@@ -296,6 +300,9 @@ func (h *Handler) promoteMasterPassword(ctx context.Context, req request, user s
 	}
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
 		return errorResponse(http.StatusConflict, "nothing_pending")
+	}
+	if errors.Is(err, store.ErrClosed) {
+		return errorResponse(http.StatusGone, "account_closed")
 	}
 	if err != nil {
 		return internal(err)

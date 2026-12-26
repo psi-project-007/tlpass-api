@@ -27,7 +27,16 @@ type Recovery struct {
 	TokenHash      string `dynamodbav:"tokenHash,omitempty"`
 	TokenExpiresAt string `dynamodbav:"tokenExpiresAt,omitempty"`
 	MFAProven      bool   `dynamodbav:"mfaProven"`
-	MFAAttempts    int    `dynamodbav:"mfaAttempts"`
+	// StartOver marks a token for finishing a start-over (TLP-042): it sets only the new Auth Hash.
+	StartOver bool `dynamodbav:"startOver,omitempty"`
+	// StartOverReadyUntil is set when a start-over's wait is over and the account was emptied:
+	// until then the email code alone gives a StartOver token (TLP-042).
+	StartOverReadyUntil string `dynamodbav:"startOverReadyUntil,omitempty"`
+	// EmptyingUntil is the lease of the request or timer that published the ready marker and
+	// is emptying the account now. While it is live no email code finishes the start-over, so
+	// no fresh vault can be set up for that emptying to delete.
+	EmptyingUntil string `dynamodbav:"emptyingUntil,omitempty"`
+	MFAAttempts   int    `dynamodbav:"mfaAttempts"`
 	// CompletingHash is the hash of the first /recovery/complete payload. Once set, only that
 	// payload can complete (or retry) the recovery, so two requests can never leave the
 	// master slot and the Cognito password from different passwords.

@@ -138,6 +138,7 @@ type Store interface {
 	DeviceStore
 	AccountStore
 	RecoveryStore
+	StartOverStore
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
 	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
 	GetProfile(ctx context.Context, userID string) (Profile, error)
