@@ -18,6 +18,7 @@ import (
 	"github.com/psi-project-007/tlpass-api/internal/mail"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/triggers"
+	"github.com/psi-project-007/tlpass-api/internal/turnstile"
 )
 
 // cognitoUsers deletes users from the pool named by USER_POOL_ID.
@@ -40,10 +41,11 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	params := ssm.NewFromConfig(cfg)
 	h := &triggers.Handler{
 		Store: &store.Dynamo{DB: dynamodb.NewFromConfig(cfg), Table: os.Getenv("TABLE_NAME")},
 		Now:   time.Now,
-		Mail:  mail.FromEnv(ssm.NewFromConfig(cfg), os.Getenv("BREVO_KEY_PARAM"), os.Getenv("MAIL_FROM")),
+		Mail:  mail.FromEnv(params, os.Getenv("BREVO_KEY_PARAM"), os.Getenv("MAIL_FROM")),
 		// Dev only (TPASS-125): without it, codes for .test addresses are dropped.
 		TestInbox: os.Getenv("TEST_MAILBOX") == "on",
 	}
@@ -52,6 +54,10 @@ func main() {
 	// binary with USER_POOL_ID set. Without it the cleanup refuses to run.
 	if pool := os.Getenv("USER_POOL_ID"); pool != "" {
 		h.Users = cognitoUsers{client: cip.NewFromConfig(cfg), pool: pool}
+	}
+	// The Turnstile secret key (TLP-005). Without it every sign-in after a lock is refused.
+	if param := os.Getenv("TURNSTILE_SECRET_PARAM"); param != "" {
+		h.HumanCheck = &turnstile.Verifier{Secret: mail.SSMKey(params, param)}
 	}
 	lambda.Start(h.Handle)
 }
