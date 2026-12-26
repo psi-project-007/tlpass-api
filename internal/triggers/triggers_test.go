@@ -59,9 +59,9 @@ func TestAdminCreateUserIsRefused(t *testing.T) {
 	}
 }
 
-func TestAuthenticationTriggersPassThrough(t *testing.T) {
+func TestOtherTriggersPassThrough(t *testing.T) {
 	h, _ := handler()
-	in := `{"triggerSource":"PreAuthentication_Authentication","response":{}}`
+	in := `{"triggerSource":"CustomMessage_SignUp","response":{}}`
 	out, err := h.Handle(context.Background(), json.RawMessage(in))
 	if err != nil || string(out) != in {
 		t.Errorf("out %s err %v", out, err)
