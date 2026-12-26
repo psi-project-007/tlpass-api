@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/psi-project-007/tlpass-api/internal/store"
 )
@@ -29,11 +31,22 @@ type profileView struct {
 	KDF   store.KDF `json:"kdf"`
 	Slots struct {
 		Master string `json:"master"`
+		// MasterPending is a new master slot from a change that is running or stopped
+		// half-way (TLP-007): a login whose password fails Master tries it, and opens it only
+		// if Cognito took that password.
+		MasterPending string `json:"masterPending,omitempty"`
 	} `json:"slots"`
 	Settings store.Settings `json:"settings"`
 	// RecoveryKeyRequired is true until the recovery key is confirmed (TLP-037).
 	RecoveryKeyRequired bool   `json:"recoveryKeyRequired"`
 	EmailVerifiedAt     string `json:"emailVerifiedAt"`
+	// MasterChangeUnfinished: a master password change is master, but its other sessions
+	// may not have ended or its email may not have gone out. A sign-in with the new password
+	// finishes it through POST /profile/master-password/promote (TLP-007 AC3).
+	MasterChangeUnfinished bool `json:"masterChangeUnfinished,omitempty"`
+	// PendingReset is a timed reset waiting to complete (TLP-008): its type and completesAt,
+	// for the banner every logged-in session shows.
+	PendingReset *store.PendingReset `json:"pendingReset,omitempty"`
 }
 
 // validKDF refuses an unknown type or anything below the tlpass-crypto minimums (DEC-019).
@@ -57,6 +70,9 @@ func (h *Handler) getProfile(ctx context.Context, _ request, user string) respon
 		EmailVerifiedAt:     p.EmailVerifiedAt,
 	}
 	view.Slots.Master = p.Slots.Master
+	view.PendingReset = p.PendingReset
+	view.Slots.MasterPending = p.Slots.MasterPending
+	view.MasterChangeUnfinished = p.MasterUnfinishedAuth != ""
 	return jsonResponse(http.StatusOK, view)
 }
 
@@ -96,10 +112,35 @@ func (h *Handler) createProfile(ctx context.Context, req request, user string) r
 	return h.getProfile(ctx, req, user)
 }
 
-func (h *Handler) confirmRecovery(ctx context.Context, _ request, user string) response {
-	err := h.Store.ConfirmRecovery(ctx, user, h.now())
+// confirmRecoveryBody names the words the user just checked, by their verifier.
+type confirmRecoveryBody struct {
+	Verifier string `json:"verifier"`
+}
+
+// confirmRecovery is POST /profile/recovery-confirmed {verifier} (TLP-037, TLP-040): the user
+// typed back the words with this verifier. It opens the vault routes only while those words
+// are still the stored recovery key: a late confirmation from a key that a newer one
+// replaced is 409 recovery_key_replaced and leaves the gate closed (TPASS-217 AC2).
+//
+// An empty body is the deployed portal from before TLP-040 confirming its sign-up key, kept
+// so that portal works until it is replaced: it is accepted only while the account never
+// had a new key, so it can never confirm a replacement.
+func (h *Handler) confirmRecovery(ctx context.Context, req request, user string) response {
+	verifierHash := ""
+	if req.Body != "" {
+		var body confirmRecoveryBody
+		if !decode(req, &body) || !verifier.MatchString(body.Verifier) {
+			return errorResponse(http.StatusBadRequest, "invalid_recovery_key")
+		}
+		sum := sha256.Sum256([]byte(body.Verifier))
+		verifierHash = hex.EncodeToString(sum[:])
+	}
+	err := h.Store.ConfirmRecoveryKey(ctx, user, verifierHash, h.now())
 	if errors.Is(err, store.ErrNotFound) {
 		return errorResponse(http.StatusNotFound, "no_profile")
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return errorResponse(http.StatusConflict, "recovery_key_replaced")
 	}
 	if err != nil {
 		return internal(err)
@@ -134,3 +175,56 @@ func (h *Handler) updateSettings(ctx context.Context, req request, user string) 
 	}
 	return jsonResponse(http.StatusOK, settings)
 }
+
+// reauthWindow is how recent the sign-in must be for a recovery key change (TLP-040).
+const reauthWindow = 5 * time.Minute
+
+// recoveryKeyBody is a new recovery slot (the Vault Key wrapped under the new words) and the
+// new words' verifier.
+type recoveryKeyBody struct {
+	RecoverySlot string `json:"recoverySlot"`
+	Verifier     string `json:"verifier"`
+}
+
+// replaceRecoveryKey stores a new recovery key (TLP-040, TPASS-230). The ID token must come
+// from a sign-in with MFA in the last 5 minutes (auth_time), or 403 reauth_required. One write
+// replaces the slot and the verifier hash, so the old words stop working at once, and clears
+// the confirmation: the vault routes wait until the new words are checked. An email to the
+// token's address says the key changed; a token without an email claim gets 400
+// id_token_required.
+func (h *Handler) replaceRecoveryKey(ctx context.Context, req request, user string) response {
+	if !h.recentSignIn(req) {
+		return errorResponse(http.StatusForbidden, "reauth_required")
+	}
+	// The change email goes to the ID token's address, so a token without one is refused
+	// before anything changes.
+	email := claim(req, "email")
+	if email == "" {
+		return errorResponse(http.StatusBadRequest, "id_token_required")
+	}
+	var body recoveryKeyBody
+	if !decode(req, &body) || !envelope.MatchString(body.RecoverySlot) || !verifier.MatchString(body.Verifier) {
+		return errorResponse(http.StatusBadRequest, "invalid_recovery_key")
+	}
+	sum := sha256.Sum256([]byte(body.Verifier))
+	err := h.Store.ReplaceRecovery(ctx, user, body.RecoverySlot, hex.EncodeToString(sum[:]))
+	if errors.Is(err, store.ErrNotFound) {
+		return errorResponse(http.StatusNotFound, "no_profile")
+	}
+	if err != nil {
+		return internal(err)
+	}
+	if h.Mail != nil {
+		// The key is already replaced; a failed email is logged, not reported as a failed change.
+		if merr := h.Mail.Send(ctx, email, recoveryChangedSubject, recoveryChangedText); merr != nil {
+			slog.Error("recovery key email failed", "err", merr)
+		}
+	}
+	return h.getProfile(ctx, req, user)
+}
+
+const recoveryChangedSubject = "Your TLPass recovery key was changed"
+
+const recoveryChangedText = `Your TLPass recovery key was just replaced. The old recovery words no longer work.
+
+If you did not do this, log in and create a new recovery key at once, and change your master password.`

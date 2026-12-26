@@ -33,16 +33,16 @@ func wantHash(user string) string {
 	return base64.StdEncoding.EncodeToString(m.Sum(nil))
 }
 
-// fakeCognito answers the calls the portal makes. A password answer is right only with
+// fakeCognitoPool answers the calls the portal makes. A password answer is right only with
 // rightProof as its signature. calls records each target and body it was sent.
-type fakeCognito struct {
+type fakeCognitoPool struct {
 	t      *testing.T
 	blocks int
 	calls  []string
 	bodies []map[string]any
 }
 
-func (f *fakeCognito) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (f *fakeCognitoPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	var body map[string]any
 	_ = json.Unmarshal(b, &body)
@@ -101,13 +101,13 @@ func (f *fakeCognito) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func proxyHandler(t *testing.T) (*Handler, *fakeCognito, *time.Time) {
+func proxyHandler(t *testing.T) (*Handler, *fakeCognitoPool, *time.Time) {
 	t.Helper()
 	h := newVerifiedHandler(t)
 	clock := fixedNow
 	h.Now = func() time.Time { return clock }
 	h.TestInbox = true
-	fake := &fakeCognito{t: t}
+	fake := &fakeCognitoPool{t: t}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	h.ClientID, h.ClientSecret, h.CognitoEndpoint, h.HTTP = proxyClient, proxySecret, srv.URL, srv.Client()

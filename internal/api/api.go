@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/psi-project-007/tlpass-api/internal/mail"
+	"github.com/psi-project-007/tlpass-api/internal/reset"
 	"github.com/psi-project-007/tlpass-api/internal/session"
 	"github.com/psi-project-007/tlpass-api/internal/store"
 	"github.com/psi-project-007/tlpass-api/internal/verify"
@@ -39,6 +40,16 @@ type Handler struct {
 	ClientID, ClientSecret, CognitoEndpoint string
 	// HTTP sends the proxied calls; nil uses a client with a 10-second timeout.
 	HTTP *http.Client
+	// Passwords sets the Cognito password for a master password change (TLP-007).
+	Passwords Passwords
+	// FaultSwitch lets a change to a .test address ask for a failure after the Cognito step.
+	// Only dev (FAULT_AFTER_COGNITO=on) and local runs turn it on, never production.
+	FaultSwitch bool
+	// MFA and Resets turn on the lost MFA device paths (TLP-008); PortalURL starts the
+	// cancel link in the email.
+	MFA       MFAAdmin
+	Resets    *reset.Pending
+	PortalURL string
 }
 
 // verifier is the email code service over the handler's store and sender.
@@ -57,6 +68,10 @@ var public = map[string]func(h *Handler, ctx context.Context, req request) respo
 	"POST /verify-email/resend": (*Handler).resendCode,
 	"GET /test-inbox":           (*Handler).testInbox,
 	"POST /cognito":             (*Handler).cognito,
+
+	// TLP-008 lost MFA device.
+	"POST /mfa/reset":    (*Handler).mfaReset,
+	"POST /reset/cancel": (*Handler).cancelResetByLink,
 }
 
 type route func(h *Handler, ctx context.Context, req request, user string) response
@@ -65,6 +80,7 @@ var routes = map[string]route{
 	"GET /profile":                     (*Handler).getProfile,
 	"POST /profile":                    (*Handler).createProfile,
 	"POST /profile/recovery-confirmed": (*Handler).confirmRecovery,
+	"PUT /profile/recovery-key":        (*Handler).replaceRecoveryKey,
 	"PUT /profile/settings":            (*Handler).updateSettings,
 	"POST /unlock/failed":              (*Handler).unlockFailed,
 	"POST /unlock/succeeded":           (*Handler).unlockSucceeded,
@@ -79,6 +95,13 @@ var routes = map[string]route{
 	"GET /sessions":                    (*Handler).listSessions,
 	"DELETE /sessions/{id}":            (*Handler).endOneSession,
 	"DELETE /sessions":                 (*Handler).endOtherSessions,
+
+	// TLP-007 master password change.
+	"PUT /profile/master-password":          (*Handler).changeMasterPassword,
+	"POST /profile/master-password/promote": (*Handler).promoteMasterPassword,
+
+	// TLP-008 pending reset banner.
+	"DELETE /profile/pending-reset": (*Handler).cancelPendingReset,
 }
 
 // Handle is the Lambda entry point. Whatever a route returns, the response goes out with
@@ -120,6 +143,13 @@ func (h *Handler) route(ctx context.Context, req request) (response, error) {
 			return errorResponse(http.StatusUnauthorized, "session_ended"), nil
 		}
 		return internal(err), nil
+	}
+	// Vault routes wait until the recovery key is confirmed (TPASS-217 AC2, TLP-040).
+	if strings.Contains(req.RouteKey, " /items") {
+		var res *response
+		if ctx, res = h.requireConfirmedVault(ctx, user, !strings.HasPrefix(req.RouteKey, "GET ")); res != nil {
+			return *res, nil
+		}
 	}
 	return fn(h, ctx, req, user), nil
 }

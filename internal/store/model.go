@@ -33,6 +33,9 @@ var DefaultKDF = KDF{Type: "argon2id", Memory: 64, Iterations: 3, Parallelism: 4
 type Slots struct {
 	Master   string `json:"master" dynamodbav:"master"`
 	Recovery string `json:"recovery" dynamodbav:"recovery"`
+	// MasterPending is the Vault Key wrapped under a new master password while a change is
+	// on its way (TLP-007); it replaces Master once Cognito has the new Auth Hash.
+	MasterPending string `json:"-" dynamodbav:"masterPending,omitempty"`
 }
 
 // Settings are the per-account portal settings (TLP-015, TLP-017).
@@ -52,8 +55,23 @@ type Profile struct {
 	Settings             Settings `dynamodbav:"settings"`
 	EmailVerifiedAt      string   `dynamodbav:"emailVerifiedAt,omitempty"`
 	RecoveryConfirmedAt  string   `dynamodbav:"recoveryConfirmedAt,omitempty"`
-	CreatedAt            string   `dynamodbav:"createdAt"`
-	Lockout              Lockout  `dynamodbav:"lockout,omitempty"`
+	// RecoveryReplaced is set by the first new recovery key (TLP-040). From then on every
+	// confirmation must name its words (ConfirmRecoveryKey).
+	RecoveryReplaced bool    `dynamodbav:"recoveryReplaced,omitempty"`
+	CreatedAt        string  `dynamodbav:"createdAt"`
+	Lockout          Lockout `dynamodbav:"lockout,omitempty"`
+	// MasterPendingSetAt is when the pending master slot was stored; a change that started
+	// more than a minute before is treated as stopped half-way (TLP-007).
+	MasterPendingSetAt string `dynamodbav:"masterPendingSetAt,omitempty"`
+	// MasterPendingAuth is the SHA-256 (hex) of the Auth Hash the pending change gives
+	// Cognito, so finishing a stopped change sets that same password (TLP-007).
+	MasterPendingAuth string `dynamodbav:"masterPendingAuth,omitempty"`
+	// MasterUnfinishedAuth is set by the promote, from MasterPendingAuth, in the same write:
+	// the new slot is master, but the other sessions may not have ended and the email may not
+	// have gone out. FinishMasterChange removes it once both are done (TLP-007 AC3).
+	MasterUnfinishedAuth string `dynamodbav:"masterUnfinishedAuth,omitempty"`
+	// ResetState holds the MFA and recovery reset fields (TLP-008), see reset.go.
+	ResetState
 }
 
 // Lockout holds the server-side attempt counters on the profile, so reloading the page
@@ -115,6 +133,8 @@ type SincePos struct {
 }
 
 type Store interface {
+	MasterStore
+	ResetStore
 	GetPrelogin(ctx context.Context, emailHash string) (KDF, error)
 	// GetProfile returns ErrNotFound until the vault is set up, even when the sign-up record exists.
 	GetProfile(ctx context.Context, userID string) (Profile, error)
@@ -128,6 +148,15 @@ type Store interface {
 	// emailVerifiedAt: only VerifyEmail does (TLP-002). p.EmailVerifiedAt is ignored.
 	CreateProfile(ctx context.Context, userID, emailHash string, p Profile) error
 	ConfirmRecovery(ctx context.Context, userID, at string) error
+	// ConfirmRecoveryKey sets recoveryConfirmedAt only while the stored verifier hash is still
+	// verifierHash: a confirmation of words that a later new key replaced is ErrConflict
+	// (TLP-040). verifierHash "" is a portal from before TLP-040 confirming the sign-up key: it
+	// is accepted only while no new key was ever made (ErrConflict after). ErrNotFound unless
+	// the vault is set up.
+	ConfirmRecoveryKey(ctx context.Context, userID, verifierHash, at string) error
+	// ReplaceRecovery sets a new recovery slot and verifier hash in one write and removes
+	// recoveryConfirmedAt (TLP-040); ErrNotFound unless the vault is set up.
+	ReplaceRecovery(ctx context.Context, userID, slot, verifierHash string) error
 	// UpdateSettings replaces the settings map on a set-up profile (TLP-015); ErrNotFound otherwise.
 	UpdateSettings(ctx context.Context, userID string, s Settings) error
 
